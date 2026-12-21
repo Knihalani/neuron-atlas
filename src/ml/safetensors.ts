@@ -1,0 +1,164 @@
+import type { TensorData } from '../types';
+
+interface SafeTensorHeaderEntry {
+  dtype: string;
+  shape: number[];
+  data_offsets: [number, number];
+}
+
+export interface LoadedWeights {
+  tensors: Map<string, TensorData>;
+  parameterCount: number;
+  files: string[];
+}
+
+function fp16ToFloat32(bits: number): number {
+  const sign = (bits & 0x8000) ? -1 : 1;
+  const exponent = (bits >> 10) & 0x1f;
+  const fraction = bits & 0x03ff;
+  if (exponent === 0) return sign * Math.pow(2, -14) * (fraction / 1024);
+  if (exponent === 0x1f) return fraction ? NaN : sign * Infinity;
+  return sign * Math.pow(2, exponent - 15) * (1 + fraction / 1024);
+}
+
+function bf16ToFloat32(bits: number): number {
+  const out = new ArrayBuffer(4);
+  const u16 = new Uint16Array(out);
+  u16[1] = bits;
+  return new Float32Array(out)[0];
+}
+
+function elementCount(shape: number[]): number {
+  return shape.reduce((a, b) => a * b, 1);
+}
+
+export function decodeTensor(dtype: string, shape: number[], bytes: Uint8Array): TensorData {
+  const count = elementCount(shape);
+  const copy = bytes.slice().buffer;
+  if (dtype === 'F32' || dtype === 'FLOAT32') {
+    const data = new Float32Array(copy, 0, count);
+    return { shape, data };
+  }
+  if (dtype === 'F64' || dtype === 'FLOAT64') {
+    const src = new Float64Array(copy, 0, count);
+    return { shape, data: Float32Array.from(src) };
+  }
+  if (dtype === 'F16' || dtype === 'FLOAT16' || dtype === 'HALF') {
+    const src = new Uint16Array(copy, 0, count);
+    const data = new Float32Array(count);
+    for (let i = 0; i < count; i++) data[i] = fp16ToFloat32(src[i]);
+    return { shape, data };
+  }
+  if (dtype === 'BF16' || dtype === 'BFLOAT16') {
+    const src = new Uint16Array(copy, 0, count);
+    const data = new Float32Array(count);
+    for (let i = 0; i < count; i++) data[i] = bf16ToFloat32(src[i]);
+    return { shape, data };
+  }
+  if (dtype === 'I32' || dtype === 'INT32') {
+    const src = new Int32Array(copy, 0, count);
+    return { shape, data: Float32Array.from(src) };
+  }
+  if (dtype === 'I64' || dtype === 'INT64') {
+    const src = new BigInt64Array(copy, 0, count);
+    const data = new Float32Array(count);
+    for (let i = 0; i < count; i++) data[i] = Number(src[i]);
+    return { shape, data };
+  }
+  if (dtype === 'U8' || dtype === 'UINT8' || dtype === 'BOOL') {
+    return { shape, data: Float32Array.from(bytes.slice(0, count)) };
+  }
+  throw new Error(`Unsupported safetensors dtype ${dtype}`);
+}
+
+export async function parseSafetensors(buffer: ArrayBuffer, tensors: Map<string, TensorData>, prefix = ''): Promise<number> {
+  if (buffer.byteLength < 8) throw new Error('Safetensors file is too small');
+  const view = new DataView(buffer);
+  const headerLength = Number(view.getBigUint64(0, true));
+  if (headerLength <= 0 || headerLength > buffer.byteLength - 8) {
+    throw new Error('Invalid safetensors header length');
+  }
+  const headerBytes = new Uint8Array(buffer, 8, headerLength);
+  const header = JSON.parse(new TextDecoder().decode(headerBytes)) as Record<string, SafeTensorHeaderEntry | string>;
+  const dataStart = 8 + headerLength;
+  let added = 0;
+  for (const [rawName, entry] of Object.entries(header)) {
+    if (rawName === '__metadata__' || typeof entry === 'string') continue;
+    const [start, end] = entry.data_offsets;
+    const bytes = new Uint8Array(buffer, dataStart + start, end - start);
+    tensors.set(prefix + rawName, decodeTensor(entry.dtype, entry.shape, bytes));
+    added++;
+  }
+  return added;
+}
+
+function totalParameters(tensors: Map<string, TensorData>): number {
+  let total = 0;
+  for (const tensor of tensors.values()) total += tensor.data.length;
+  return total;
+}
+
+function cleanRelativePath(path: string): string {
+  const normalized = path.replace(/\\/g, '/').replace(/^\.?\//, '');
+  const parts = normalized.split('/').filter(Boolean);
+  return parts.length > 1 ? parts.slice(1).join('/') : normalized;
+}
+
+export function isSafetensorsPath(path: string): boolean {
+  return path.toLowerCase().endsWith('.safetensors');
+}
+
+export async function loadUploadedWeights(files: Array<{ path: string; file: File }>): Promise<LoadedWeights> {
+  const tensors = new Map<string, TensorData>();
+  const byPath = new Map(files.map((f) => [cleanRelativePath(f.path), f.file]));
+  const weightFiles = [...byPath.keys()].filter(isSafetensorsPath).sort();
+  if (!weightFiles.length) throw new Error('No .safetensors file found in the upload');
+
+  const indexPath = [...byPath.keys()].find((path) => path.endsWith('model.safetensors.index.json'));
+  const ordered: string[] = [];
+  if (indexPath) {
+    const index = JSON.parse(await byPath.get(indexPath)!.text()) as { weight_map?: Record<string, string> };
+    const shardSet = new Set(Object.values(index.weight_map ?? {}));
+    for (const shard of shardSet) {
+      const match = weightFiles.find((path) => path.endsWith(shard) || path.split('/').pop() === shard);
+      if (match) ordered.push(match);
+    }
+  }
+  for (const path of weightFiles) if (!ordered.includes(path)) ordered.push(path);
+
+  const loadedFiles: string[] = [];
+  for (const path of ordered) {
+    const file = byPath.get(path)!;
+    await parseSafetensors(await file.arrayBuffer(), tensors);
+    loadedFiles.push(path);
+  }
+  return { tensors, parameterCount: totalParameters(tensors), files: loadedFiles };
+}
+
+export async function loadRepoWeights(repoId: string, onProgress?: (detail: string) => void): Promise<LoadedWeights> {
+  const api = `https://huggingface.co/api/models/${encodeURIComponent(repoId).replace(/%2F/g, '/')}`;
+  const metaResponse = await fetch(api);
+  if (!metaResponse.ok) throw new Error(`Could not inspect ${repoId} (${metaResponse.status})`);
+  const meta = await metaResponse.json() as { siblings?: Array<{ rfilename: string }> };
+  const siblings = meta.siblings?.map((s) => s.rfilename) ?? [];
+  let weightFiles = siblings.filter(isSafetensorsPath).filter((p) => !p.includes('consolidated'));
+  if (!weightFiles.length) throw new Error(`${repoId} does not publish .safetensors weights`);
+
+  const indexPath = weightFiles.find((p) => p.endsWith('.index.json'));
+  const tensors = new Map<string, TensorData>();
+  const loadedFiles: string[] = [];
+  if (indexPath) {
+    const indexResponse = await fetch(`https://huggingface.co/${repoId}/resolve/main/${indexPath}`);
+    const index = await indexResponse.json() as { weight_map?: Record<string, string> };
+    weightFiles = [...new Set(Object.values(index.weight_map ?? {}))];
+  }
+
+  for (const [i, path] of weightFiles.entries()) {
+    onProgress?.(`Downloading ${path} (${i + 1}/${weightFiles.length})`);
+    const response = await fetch(`https://huggingface.co/${repoId}/resolve/main/${path}`);
+    if (!response.ok) throw new Error(`Could not download ${path} (${response.status})`);
+    await parseSafetensors(await response.arrayBuffer(), tensors);
+    loadedFiles.push(path);
+  }
+  return { tensors, parameterCount: totalParameters(tensors), files: loadedFiles };
+}
