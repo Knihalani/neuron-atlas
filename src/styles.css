@@ -689,7 +689,14 @@ button.secondary {
     max-height: 42vh;
     border-radius: 8px 8px 0 0;
   }
-  .control-panel { display: block; max-height: 38vh; }
+  .control-panel {
+    display: block;
+    top: 58px;
+    bottom: auto;
+    max-height: 32vh;
+    border-radius: 0 0 8px 8px;
+  }
+  .inspector { max-height: 38vh; }
   .inspector.empty { display: none; }
   .scene-hud { display: none; }
 }
