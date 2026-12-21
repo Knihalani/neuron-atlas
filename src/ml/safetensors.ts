@@ -151,8 +151,8 @@ function chooseIndexlessWeights(paths: string[], description: string): string[] 
   const groups = new Map<string, Group>();
   for (const path of paths) {
     const shard = parseCanonicalShard(path);
-    if (!shard) continue;
-    const key = `${shard.directory}\0${shard.variant}\0${shard.total}`;
+    if (!shard || shard.directory) continue;
+    const key = `${shard.variant}\0${shard.total}`;
     if (!groups.has(key)) {
       groups.set(key, { directory: shard.directory, variant: shard.variant, total: shard.total, byIndex: new Map(), duplicate: false });
     }
@@ -175,7 +175,7 @@ function chooseIndexlessWeights(paths: string[], description: string): string[] 
   }
 
   const variantPriority = (variant: string) => ['default', 'fp32', 'fp16', 'bf16'].indexOf(variant);
-  const rank = (group: Group) => [group.directory ? 1 : 0, variantPriority(group.variant)].join('\0');
+  const rank = (group: Group) => String(variantPriority(group.variant));
   complete.sort((a, b) => rank(a).localeCompare(rank(b)));
   const best = complete[0];
   if (complete.filter((group) => rank(group) === rank(best)).length > 1) {
