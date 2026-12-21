@@ -116,94 +116,9 @@ function isCanonicalShardPath(path: string): boolean {
   return CANONICAL_SHARD_PATTERN.test(path.split('/').pop() ?? path);
 }
 
-interface NumberedShard {
-  path: string;
-  directory: string;
-  prefix: string;
-  variant: string;
-  index: number;
-  total: number;
-}
-
-function parseNumberedShard(path: string): NumberedShard | null {
-  const filename = path.split('/').pop() ?? path;
-  const match = filename.match(/^(.*)-(\d+)-of-(\d+)((?:\.(?:fp16|bf16|fp32))?)\.safetensors$/i);
-  if (!match) return null;
-  let prefix = match[1];
-  let variant = match[4] ? match[4].slice(1).toLowerCase() : 'default';
-  const prefixPrecision = prefix.match(/^(.*?)[._-](fp16|bf16|fp32)$/i);
-  if (prefixPrecision) {
-    prefix = prefixPrecision[1];
-    variant = prefixPrecision[2].toLowerCase();
-  }
-  return {
-    path,
-    directory: path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '',
-    prefix,
-    variant,
-    index: Number(match[2]),
-    total: Number(match[3]),
-  };
-}
-
-function shardPriority(variant: string): number {
-  return ['default', 'fp32', 'fp16', 'bf16'].indexOf(variant);
-}
-
-function prefixPriority(prefix: string): number {
-  return ['model', 'pytorch_model', 'weights'].indexOf(prefix);
-}
-
-function completeNumberedShardSet(paths: string[], description: string): string[] | null {
-  interface Group {
-    directory: string;
-    prefix: string;
-    variant: string;
-    total: number;
-    byIndex: Map<number, string>;
-  }
-  const groups = new Map<string, Group>();
-  let sawNumbered = false;
-  for (const path of paths) {
-    const shard = parseNumberedShard(path);
-    if (!shard) continue;
-    sawNumbered = true;
-    const key = `${shard.directory}\0${shard.prefix}\0${shard.variant}\0${shard.total}`;
-    if (!groups.has(key)) {
-      groups.set(key, { directory: shard.directory, prefix: shard.prefix, variant: shard.variant, total: shard.total, byIndex: new Map() });
-    }
-    groups.get(key)!.byIndex.set(shard.index, shard.path);
-  }
-  if (!sawNumbered) return null;
-
-  const complete = [...groups.values()]
-    .filter((group) => group.total > 0 && group.byIndex.size === group.total && [...group.byIndex.keys()].every((index) => index >= 1 && index <= group.total));
-  if (!complete.length) {
-    throw new Error(`${description} contains numbered safetensors shards but no complete shard set`);
-  }
-  const coreRank = (group: Group) => [
-    group.directory ? 1 : 0,
-    prefixPriority(group.prefix) === -1 ? 10 : prefixPriority(group.prefix),
-    shardPriority(group.variant) === -1 ? 10 : shardPriority(group.variant),
-  ].join('\0');
-  complete.sort((a, b) => {
-    const rank = coreRank(a).localeCompare(coreRank(b));
-    if (rank) return rank;
-    return `${a.directory}\0${a.prefix}\0${a.variant}`.localeCompare(`${b.directory}\0${b.prefix}\0${b.variant}`);
-  });
-  const best = complete[0];
-  if (complete.filter((group) => coreRank(group) === coreRank(best)).length > 1) {
-    throw new Error(`${description} contains multiple complete indexless checkpoint groups; select the intended checkpoint files directly`);
-  }
-  return [...best.byIndex.keys()].sort((a, b) => a - b).map((index) => best.byIndex.get(index)!);
-}
-
 function chooseIndexlessWeights(paths: string[], description: string): string[] {
   if (paths.includes('model.safetensors')) return ['model.safetensors'];
   if (paths.length === 1) return paths;
-
-  const numbered = completeNumberedShardSet(paths, description);
-  if (numbered) return numbered;
 
   const groups = new Map<string, string[]>();
   for (const path of paths) {
