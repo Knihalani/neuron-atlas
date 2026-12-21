@@ -137,4 +137,16 @@ function syntheticGpt2() {
   assert.equal(result.tensors.get('w')?.data[0], 4);
 }
 
+{
+  const first = 'weights-00001-of-00002.safetensors';
+  const second = 'weights-00002-of-00002.safetensors';
+  const result = await loadUploadedWeights([
+    { path: first, file: safetensorsFile(first, 'w1', 5) },
+    { path: second, file: safetensorsFile(second, 'w2', 6) },
+  ]);
+  assert.deepEqual(result.files, [first, second]);
+  assert.equal(result.tensors.get('w1')?.data[0], 5);
+  assert.equal(result.tensors.get('w2')?.data[0], 6);
+}
+
 console.log('math and inference tests passed');
