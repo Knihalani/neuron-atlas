@@ -110,17 +110,52 @@ export function isSafetensorsPath(path: string): boolean {
   return path.toLowerCase().endsWith('.safetensors');
 }
 
+const CANONICAL_SHARD_PATTERN = /^model(?:\.(?:fp16|bf16|fp32))?(?:-\d{5}-of-\d{5})?(?:\.(?:fp16|bf16|fp32))?\.safetensors$/;
+
+function isCanonicalShardPath(path: string): boolean {
+  return CANONICAL_SHARD_PATTERN.test(path.split('/').pop() ?? path);
+}
+
+function chooseIndexlessWeights(paths: string[], description: string): string[] {
+  if (paths.includes('model.safetensors')) return ['model.safetensors'];
+  if (paths.length === 1) return paths;
+
+  const groups = new Map<string, string[]>();
+  for (const path of paths) {
+    if (!isCanonicalShardPath(path)) continue;
+    const directory = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+    groups.set(directory, [...(groups.get(directory) ?? []), path]);
+  }
+  if (!groups.size) {
+    throw new Error(`${description} contains multiple safetensors files but no model shard index; refusing to merge unrelated checkpoints`);
+  }
+  let group = groups.get('');
+  if (!group) {
+    if (groups.size > 1) {
+      throw new Error(`${description} contains multiple indexless checkpoint groups; select the intended checkpoint files directly`);
+    }
+    group = [...groups.values()][0];
+  }
+  return consistentShardSet(group.sort());
+}
+
 export async function loadUploadedWeights(files: Array<{ path: string; file: File }>): Promise<LoadedWeights> {
   const tensors = new Map<string, TensorData>();
   const byPath = new Map(files.map((f) => [cleanRelativePath(f.path), f.file]));
   const weightFiles = [...byPath.keys()].filter(isSafetensorsPath).sort();
   if (!weightFiles.length) throw new Error('No .safetensors file found in the upload');
 
-  const indexPath = [...byPath.keys()].find((path) => path.endsWith('model.safetensors.index.json'));
+  const hasRootModel = weightFiles.includes('model.safetensors');
+  const indexPath = hasRootModel
+    ? undefined
+    : [...byPath.keys()].filter(isShardIndexPath)
+      .sort((a, b) => shardIndexPriority(a) - shardIndexPriority(b))[0];
   const ordered: string[] = [];
-  if (indexPath) {
+  if (hasRootModel) {
+    ordered.push('model.safetensors');
+  } else if (indexPath) {
     const index = JSON.parse(await byPath.get(indexPath)!.text()) as { weight_map?: Record<string, string> };
-    const shardSet = new Set(Object.values(index.weight_map ?? {}));
+    const shardSet = [...new Set(Object.values(index.weight_map ?? {}))].sort();
     const indexDir = indexPath.includes('/') ? indexPath.slice(0, indexPath.lastIndexOf('/') + 1) : '';
     for (const shard of shardSet) {
       const shardName = shard.split('/').pop() ?? shard;
@@ -129,11 +164,11 @@ export async function loadUploadedWeights(files: Array<{ path: string; file: Fil
         ?? weightFiles.find((path) => path.endsWith(`/${shard}`))
         ?? weightFiles.find((path) => !path.includes('/') && path.split('/').pop() === shardName)
         ?? weightFiles.find((path) => path.split('/').pop() === shardName);
-      if (match) ordered.push(match);
+      if (!match) throw new Error(`Shard ${shard} from ${indexPath} was not found in the upload`);
+      ordered.push(match);
     }
-  }
-  if (!indexPath) {
-    for (const path of weightFiles) if (!ordered.includes(path)) ordered.push(path);
+  } else {
+    ordered.push(...chooseIndexlessWeights(weightFiles, 'The upload'));
   }
 
   const loadedFiles: string[] = [];
@@ -196,14 +231,8 @@ export async function loadRepoWeights(repoId: string, onProgress?: (detail: stri
     weightFiles = [...new Set(Object.values(index.weight_map ?? {}))]
       .map((shard) => shard.includes('/') ? shard : indexDir + shard)
       .sort();
-  } else if (allWeightFiles.length === 1) {
-    weightFiles = allWeightFiles;
   } else {
-    const canonicalShards = allWeightFiles.filter((path) => !path.includes('/') && /^model(?:\.(?:fp16|bf16|fp32))?(?:-\d{5}-of-\d{5})?(?:\.(?:fp16|bf16|fp32))?\.safetensors$/.test(path)).sort();
-    if (!canonicalShards.length) {
-      throw new Error(`${repoId} publishes multiple safetensors files but no model shard index; refusing to merge unrelated checkpoints`);
-    }
-    weightFiles = consistentShardSet(canonicalShards);
+    weightFiles = chooseIndexlessWeights(allWeightFiles, repoId);
   }
 
   const tensors = new Map<string, TensorData>();
