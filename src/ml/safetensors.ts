@@ -86,7 +86,9 @@ export async function parseSafetensors(buffer: ArrayBuffer, tensors: Map<string,
     if (rawName === '__metadata__' || typeof entry === 'string') continue;
     const [start, end] = entry.data_offsets;
     const bytes = new Uint8Array(buffer, dataStart + start, end - start);
-    tensors.set(prefix + rawName, decodeTensor(entry.dtype, entry.shape, bytes));
+    const name = prefix + rawName;
+    if (tensors.has(name)) throw new Error(`Duplicate tensor ${name} across safetensors files`);
+    tensors.set(name, decodeTensor(entry.dtype, entry.shape, bytes));
     added++;
   }
   return added;
@@ -151,6 +153,26 @@ function shardIndexPriority(path: string): number {
   return (path.includes('/') ? 2 : 0) + (path.endsWith('.safetensors.index.json') ? 0 : 1);
 }
 
+function precisionVariant(path: string): string {
+  const filename = path.split('/').pop() ?? path;
+  const match = filename.match(/(?:^|[._-])(fp16|bf16|fp32)(?=[.-])/i);
+  return match?.[1].toLowerCase() ?? 'default';
+}
+
+function consistentShardSet(paths: string[]): string[] {
+  const groups = new Map<string, string[]>();
+  for (const path of paths) {
+    const variant = precisionVariant(path);
+    groups.set(variant, [...(groups.get(variant) ?? []), path]);
+  }
+  if (groups.size <= 1) return paths;
+  for (const variant of ['default', 'fp32', 'fp16', 'bf16']) {
+    const group = groups.get(variant);
+    if (group) return group.sort();
+  }
+  return [...groups.values()][0].sort();
+}
+
 export async function loadRepoWeights(repoId: string, onProgress?: (detail: string) => void): Promise<LoadedWeights> {
   const api = `https://huggingface.co/api/models/${encodeURIComponent(repoId).replace(/%2F/g, '/')}`;
   const metaResponse = await fetch(api);
@@ -181,7 +203,7 @@ export async function loadRepoWeights(repoId: string, onProgress?: (detail: stri
     if (!canonicalShards.length) {
       throw new Error(`${repoId} publishes multiple safetensors files but no model shard index; refusing to merge unrelated checkpoints`);
     }
-    weightFiles = canonicalShards;
+    weightFiles = consistentShardSet(canonicalShards);
   }
 
   const tensors = new Map<string, TensorData>();
