@@ -124,8 +124,9 @@ export async function loadUploadedWeights(files: Array<{ path: string; file: Fil
       const shardName = shard.split('/').pop() ?? shard;
       const exactCandidates = [indexDir + shard, shard, indexDir + shardName, shardName];
       const match = exactCandidates.map((candidate) => weightFiles.find((path) => path === candidate)).find(Boolean)
+        ?? weightFiles.find((path) => path.endsWith(`/${shard}`))
         ?? weightFiles.find((path) => !path.includes('/') && path.split('/').pop() === shardName)
-        ?? weightFiles.find((path) => path.endsWith(`/${shard}`) || path.split('/').pop() === shardName);
+        ?? weightFiles.find((path) => path.split('/').pop() === shardName);
       if (match) ordered.push(match);
     }
   }
