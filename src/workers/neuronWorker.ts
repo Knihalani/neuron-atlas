@@ -232,7 +232,7 @@ function analyzeActivations(
   for (let neuron = 0; neuron < neuronCount; neuron++) {
     const layer = Math.floor(neuron / spec.intermediateSize);
     const unit = neuron % spec.intermediateSize;
-    const profile = standardizedProfiles.slice(neuron * featureCount, neuron * featureCount + featureCount);
+    const profile = featureMatrix.slice(neuron * featureCount, neuron * featureCount + featureCount);
     const ranked = FEATURES.map((feature, index) => ({ feature: feature.id, score: profile[index] }))
       .sort((a, b) => Math.abs(b.score) - Math.abs(a.score));
     const best = ranked[0];
