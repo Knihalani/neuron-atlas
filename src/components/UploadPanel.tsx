@@ -9,6 +9,40 @@ function uploadedFiles(list: FileList | File[]): UploadedFile[] {
   }));
 }
 
+function traverseEntry(entry: FileSystemEntry): Promise<UploadedFile[]> {
+  if (entry.isFile) {
+    return new Promise((resolve, reject) => {
+      (entry as FileSystemFileEntry).file((file) => {
+        resolve([{ file, path: entry.fullPath.replace(/^\/+/, '') || file.name }]);
+      }, reject);
+    });
+  }
+  if (!entry.isDirectory) return Promise.resolve([]);
+  const reader = (entry as FileSystemDirectoryEntry).createReader();
+  const readBatch = () => new Promise<FileSystemEntry[]>((resolve, reject) => reader.readEntries(resolve, reject));
+  return (async () => {
+    const entries: FileSystemEntry[] = [];
+    for (;;) {
+      const batch = await readBatch();
+      if (!batch.length) break;
+      entries.push(...batch);
+    }
+    const files: UploadedFile[] = [];
+    for (const child of entries) files.push(...await traverseEntry(child));
+    return files;
+  })();
+}
+
+async function droppedFiles(dataTransfer: DataTransfer): Promise<UploadedFile[]> {
+  const entries = Array.from(dataTransfer.items)
+    .map((item) => item.webkitGetAsEntry())
+    .filter((entry): entry is FileSystemEntry => !!entry);
+  if (!entries.length) return uploadedFiles(dataTransfer.files);
+  const files: UploadedFile[] = [];
+  for (const entry of entries) files.push(...await traverseEntry(entry));
+  return files;
+}
+
 export function UploadPanel() {
   const analyzeFiles = useAtlasStore((s) => s.analyzeFiles);
   const analyzeRepo = useAtlasStore((s) => s.analyzeRepo);
@@ -48,7 +82,11 @@ export function UploadPanel() {
         onDrop={(event) => {
           event.preventDefault();
           setDragging(false);
-          if (!running && event.dataTransfer.files.length) startFiles(uploadedFiles(event.dataTransfer.files));
+          if (!running && (event.dataTransfer.files.length || event.dataTransfer.items.length)) {
+            void droppedFiles(event.dataTransfer).then((files) => {
+              if (files.length) startFiles(files);
+            });
+          }
         }}
       >
         <div className="drop-orbit" />
