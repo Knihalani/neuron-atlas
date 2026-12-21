@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-import { AutoTokenizer, env } from '@huggingface/transformers';
+import { AutoTokenizer, PreTrainedTokenizer, env } from '@huggingface/transformers';
 import { FEATURES, PROBES, featureById } from '../probes';
 import type { AnalysisResult, ClusterRecord, ModelSpec, NeuronRecord, Probe, UploadedFile, WorkerInMessage } from '../types';
 import { loadRepoWeights, loadUploadedWeights } from '../ml/safetensors';
@@ -87,15 +87,45 @@ async function readRepoConfig(repoId: string): Promise<Record<string, unknown>> 
   return response.json() as Promise<Record<string, unknown>>;
 }
 
+function uploadedNamedFile(uploaded: UploadedFile[], name: string): File | undefined {
+  return uploaded.find((item) => cleanRelativePath(item.path).split('/').pop() === name)?.file;
+}
+
+async function tokenizerJsonFallback(uploaded: UploadedFile[] | null, repoId: string, originalError: unknown) {
+  let tokenizerText: string | undefined;
+  let configText: string | undefined;
+  if (uploaded) {
+    tokenizerText = await uploadedNamedFile(uploaded, 'tokenizer.json')?.text();
+    configText = await uploadedNamedFile(uploaded, 'tokenizer_config.json')?.text();
+  } else {
+    const tokenizerResponse = await fetch(`https://huggingface.co/${repoId}/resolve/main/tokenizer.json`);
+    if (tokenizerResponse.ok) tokenizerText = await tokenizerResponse.text();
+    const configResponse = await fetch(`https://huggingface.co/${repoId}/resolve/main/tokenizer_config.json`);
+    if (configResponse.ok) configText = await configResponse.text();
+  }
+  if (!tokenizerText) throw originalError;
+  return new PreTrainedTokenizer(JSON.parse(tokenizerText), configText ? JSON.parse(configText) : {});
+}
+
 async function loadTokenizer(uploaded: UploadedFile[] | null, repoId: string) {
   if (uploaded) {
     installUploadedCache(uploaded);
-    return AutoTokenizer.from_pretrained('uploaded/model', { local_files_only: true });
+    env.allowLocalModels = true;
+    try {
+      return await AutoTokenizer.from_pretrained('uploaded/model', { local_files_only: true });
+    } catch (error) {
+      return tokenizerJsonFallback(uploaded, repoId, error);
+    }
   }
   env.useCustomCache = false;
   env.useBrowserCache = true;
+  env.allowLocalModels = false;
   env.allowRemoteModels = true;
-  return AutoTokenizer.from_pretrained(repoId);
+  try {
+    return await AutoTokenizer.from_pretrained(repoId);
+  } catch (error) {
+    return tokenizerJsonFallback(null, repoId, error);
+  }
 }
 
 function encodePrompt(tokenizer: Awaited<ReturnType<typeof loadTokenizer>>, text: string, maxSequence: number): number[] {
