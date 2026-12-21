@@ -212,14 +212,18 @@ function analyzeActivations(
   const importanceRaw = new Float32Array(neuronCount);
   const activationMeanAbs = new Float32Array(neuronCount);
   for (let neuron = 0; neuron < neuronCount; neuron++) {
-    let importance = 0;
     let meanAbs = 0;
+    let sum = 0;
+    let sumSquares = 0;
     for (let probeIndex = 0; probeIndex < probeCount; probeIndex++) {
-      const zv = z[neuron * probeCount + probeIndex];
-      importance += zv * zv;
-      meanAbs += Math.abs(activationMatrix[neuron * probeCount + probeIndex]);
+      const activation = activationMatrix[neuron * probeCount + probeIndex];
+      meanAbs += Math.abs(activation);
+      sum += activation;
+      sumSquares += activation * activation;
     }
-    importanceRaw[neuron] = Math.sqrt(importance / probeCount);
+    const mean = sum / probeCount;
+    const variance = Math.max(0, sumSquares / probeCount - mean * mean);
+    importanceRaw[neuron] = Math.sqrt(variance);
     activationMeanAbs[neuron] = meanAbs / probeCount;
     maxImportance = Math.max(maxImportance, importanceRaw[neuron]);
   }
