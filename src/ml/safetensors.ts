@@ -119,8 +119,13 @@ export async function loadUploadedWeights(files: Array<{ path: string; file: Fil
   if (indexPath) {
     const index = JSON.parse(await byPath.get(indexPath)!.text()) as { weight_map?: Record<string, string> };
     const shardSet = new Set(Object.values(index.weight_map ?? {}));
+    const indexDir = indexPath.includes('/') ? indexPath.slice(0, indexPath.lastIndexOf('/') + 1) : '';
     for (const shard of shardSet) {
-      const match = weightFiles.find((path) => path.endsWith(shard) || path.split('/').pop() === shard);
+      const shardName = shard.split('/').pop() ?? shard;
+      const exactCandidates = [indexDir + shard, shard, indexDir + shardName, shardName];
+      const match = exactCandidates.map((candidate) => weightFiles.find((path) => path === candidate)).find(Boolean)
+        ?? weightFiles.find((path) => !path.includes('/') && path.split('/').pop() === shardName)
+        ?? weightFiles.find((path) => path.endsWith(`/${shard}`) || path.split('/').pop() === shardName);
       if (match) ordered.push(match);
     }
   }
@@ -137,6 +142,14 @@ export async function loadUploadedWeights(files: Array<{ path: string; file: Fil
   return { tensors, parameterCount: totalParameters(tensors), files: loadedFiles };
 }
 
+function isShardIndexPath(path: string): boolean {
+  return /\.safetensors\.index(?:\.[^/]+)?\.json$/.test(path);
+}
+
+function shardIndexPriority(path: string): number {
+  return (path.includes('/') ? 2 : 0) + (path.endsWith('.safetensors.index.json') ? 0 : 1);
+}
+
 export async function loadRepoWeights(repoId: string, onProgress?: (detail: string) => void): Promise<LoadedWeights> {
   const api = `https://huggingface.co/api/models/${encodeURIComponent(repoId).replace(/%2F/g, '/')}`;
   const metaResponse = await fetch(api);
@@ -147,18 +160,23 @@ export async function loadRepoWeights(repoId: string, onProgress?: (detail: stri
   if (!allWeightFiles.length) throw new Error(`${repoId} does not publish .safetensors weights`);
 
   let weightFiles: string[];
-  const indexPath = siblings.find((p) => p.endsWith('.safetensors.index.json'));
-  if (indexPath) {
+  const indexPath = allWeightFiles.includes('model.safetensors')
+    ? undefined
+    : siblings.filter(isShardIndexPath).sort((a, b) => shardIndexPriority(a) - shardIndexPriority(b))[0];
+  if (allWeightFiles.includes('model.safetensors')) {
+    weightFiles = ['model.safetensors'];
+  } else if (indexPath) {
     const indexResponse = await fetch(`https://huggingface.co/${repoId}/resolve/main/${indexPath}`);
     if (!indexResponse.ok) throw new Error(`Could not download ${indexPath} (${indexResponse.status})`);
     const index = await indexResponse.json() as { weight_map?: Record<string, string> };
-    weightFiles = [...new Set(Object.values(index.weight_map ?? {}))].sort();
-  } else if (allWeightFiles.includes('model.safetensors')) {
-    weightFiles = ['model.safetensors'];
+    const indexDir = indexPath.includes('/') ? indexPath.slice(0, indexPath.lastIndexOf('/') + 1) : '';
+    weightFiles = [...new Set(Object.values(index.weight_map ?? {}))]
+      .map((shard) => shard.includes('/') ? shard : indexDir + shard)
+      .sort();
   } else if (allWeightFiles.length === 1) {
     weightFiles = allWeightFiles;
   } else {
-    const canonicalShards = allWeightFiles.filter((path) => !path.includes('/') && /^model(?:-\d{5}-of-\d{5})?\.safetensors$/.test(path)).sort();
+    const canonicalShards = allWeightFiles.filter((path) => !path.includes('/') && /^model(?:\.(?:fp16|bf16|fp32))?(?:-\d{5}-of-\d{5})?(?:\.(?:fp16|bf16|fp32))?\.safetensors$/.test(path)).sort();
     if (!canonicalShards.length) {
       throw new Error(`${repoId} publishes multiple safetensors files but no model shard index; refusing to merge unrelated checkpoints`);
     }
