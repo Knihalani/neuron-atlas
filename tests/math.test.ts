@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { CpuTransformerEngine, layerNormRows } from '../src/ml/cpuEngine';
 import { jacobiEigen, kmeans, projectPca, zScoreMatrix } from '../src/ml/analysisMath';
 import { arrangeWeights, modelSpecFromConfig } from '../src/ml/model';
+import { loadUploadedWeights } from '../src/ml/safetensors';
 import type { TensorData } from '../src/types';
 
 function tensor(shape: number[], scale = 0.03): TensorData {
@@ -15,6 +16,18 @@ function bias(count: number): TensorData {
   const data = new Float32Array(count);
   for (let i = 0; i < count; i++) data[i] = Math.cos(i * 4.7) * 0.01;
   return { shape: [count], data };
+}
+
+function safetensorsFile(name: string, tensorName: string, value: number): File {
+  const header = new TextEncoder().encode(JSON.stringify({
+    [tensorName]: { dtype: 'F32', shape: [1], data_offsets: [0, 4] },
+  }));
+  const buffer = new ArrayBuffer(8 + header.length + 4);
+  const view = new DataView(buffer);
+  view.setBigUint64(0, BigInt(header.length), true);
+  new Uint8Array(buffer, 8, header.length).set(header);
+  view.setFloat32(8 + header.length, value, true);
+  return new File([buffer], name);
 }
 
 function syntheticGpt2() {
@@ -101,6 +114,27 @@ function syntheticGpt2() {
   const output = engine.forward([1, 2, 3]);
   assert.equal(output.activations.length, 32);
   assert.ok([...output.activations].every(Number.isFinite));
+}
+
+{
+  const result = await loadUploadedWeights([
+    { path: 'model.safetensors', file: safetensorsFile('model.safetensors', 'w', 1) },
+    { path: 'model.fp16.safetensors', file: safetensorsFile('model.fp16.safetensors', 'w', 2) },
+  ]);
+  assert.deepEqual(result.files, ['model.safetensors']);
+  assert.equal(result.tensors.get('w')?.data[0], 1);
+}
+
+{
+  const shardName = 'model-00001-of-00001.safetensors';
+  const index = new File([JSON.stringify({ weight_map: { w: `shards/${shardName}` } })], 'model.safetensors.index.json');
+  const result = await loadUploadedWeights([
+    { path: 'upload/model.safetensors.index.json', file: index },
+    { path: `upload/${shardName}`, file: safetensorsFile(shardName, 'w', 3) },
+    { path: `upload/shards/${shardName}`, file: safetensorsFile(shardName, 'w', 4) },
+  ]);
+  assert.deepEqual(result.files, [`shards/${shardName}`]);
+  assert.equal(result.tensors.get('w')?.data[0], 4);
 }
 
 console.log('math and inference tests passed');
