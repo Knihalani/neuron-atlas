@@ -149,4 +149,32 @@ function syntheticGpt2() {
   );
 }
 
+{
+  const incomplete = 'model-00001-of-00002.safetensors';
+  const fp16a = 'model-00001-of-00002.fp16.safetensors';
+  const fp16b = 'model-00002-of-00002.fp16.safetensors';
+  const result = await loadUploadedWeights([
+    { path: incomplete, file: safetensorsFile(incomplete, 'ignored', 0) },
+    { path: fp16a, file: safetensorsFile(fp16a, 'w1', 7) },
+    { path: fp16b, file: safetensorsFile(fp16b, 'w2', 8) },
+  ]);
+  assert.deepEqual(result.files, [fp16a, fp16b]);
+  assert.equal(result.tensors.get('w1')?.data[0], 7);
+  assert.equal(result.tensors.get('w2')?.data[0], 8);
+}
+
+{
+  const oldShard = 'model-00001-of-00003.safetensors';
+  const currentA = 'model-00001-of-00002.safetensors';
+  const currentB = 'model-00002-of-00002.safetensors';
+  const result = await loadUploadedWeights([
+    { path: oldShard, file: safetensorsFile(oldShard, 'ignored', 0) },
+    { path: currentA, file: safetensorsFile(currentA, 'w1', 9) },
+    { path: currentB, file: safetensorsFile(currentB, 'w2', 10) },
+  ]);
+  assert.deepEqual(result.files, [currentA, currentB]);
+  assert.equal(result.tensors.get('w1')?.data[0], 9);
+  assert.equal(result.tensors.get('w2')?.data[0], 10);
+}
+
 console.log('math and inference tests passed');

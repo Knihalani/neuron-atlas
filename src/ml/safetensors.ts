@@ -116,27 +116,72 @@ function isCanonicalShardPath(path: string): boolean {
   return CANONICAL_SHARD_PATTERN.test(path.split('/').pop() ?? path);
 }
 
+interface CanonicalShard {
+  path: string;
+  directory: string;
+  variant: string;
+  index: number;
+  total: number;
+}
+
+function parseCanonicalShard(path: string): CanonicalShard | null {
+  if (!isCanonicalShardPath(path)) return null;
+  const filename = path.split('/').pop() ?? path;
+  const numbered = filename.match(/-(\d{5})-of-(\d{5})/);
+  return {
+    path,
+    directory: path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '',
+    variant: precisionVariant(path),
+    index: numbered ? Number(numbered[1]) : 0,
+    total: numbered ? Number(numbered[2]) : 0,
+  };
+}
+
 function chooseIndexlessWeights(paths: string[], description: string): string[] {
   if (paths.includes('model.safetensors')) return ['model.safetensors'];
   if (paths.length === 1) return paths;
 
-  const groups = new Map<string, string[]>();
+  interface Group {
+    directory: string;
+    variant: string;
+    total: number;
+    byIndex: Map<number, string>;
+    duplicate: boolean;
+  }
+  const groups = new Map<string, Group>();
   for (const path of paths) {
-    if (!isCanonicalShardPath(path)) continue;
-    const directory = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
-    groups.set(directory, [...(groups.get(directory) ?? []), path]);
+    const shard = parseCanonicalShard(path);
+    if (!shard) continue;
+    const key = `${shard.directory}\0${shard.variant}\0${shard.total}`;
+    if (!groups.has(key)) {
+      groups.set(key, { directory: shard.directory, variant: shard.variant, total: shard.total, byIndex: new Map(), duplicate: false });
+    }
+    const group = groups.get(key)!;
+    group.duplicate ||= group.byIndex.has(shard.index);
+    group.byIndex.set(shard.index, shard.path);
   }
   if (!groups.size) {
     throw new Error(`${description} contains multiple safetensors files but no model shard index; refusing to merge unrelated checkpoints`);
   }
-  let group = groups.get('');
-  if (!group) {
-    if (groups.size > 1) {
-      throw new Error(`${description} contains multiple indexless checkpoint groups; select the intended checkpoint files directly`);
-    }
-    group = [...groups.values()][0];
+
+  const complete = [...groups.values()].filter((group) => {
+    if (group.duplicate) return false;
+    if (group.total === 0) return group.byIndex.size === 1;
+    return group.byIndex.size === group.total
+      && [...group.byIndex.keys()].every((index) => index >= 1 && index <= group.total);
+  });
+  if (!complete.length) {
+    throw new Error(`${description} contains no complete canonical safetensors checkpoint; include its shard index or select one complete checkpoint`);
   }
-  return consistentShardSet(group.sort());
+
+  const variantPriority = (variant: string) => ['default', 'fp32', 'fp16', 'bf16'].indexOf(variant);
+  const rank = (group: Group) => [group.directory ? 1 : 0, variantPriority(group.variant)].join('\0');
+  complete.sort((a, b) => rank(a).localeCompare(rank(b)));
+  const best = complete[0];
+  if (complete.filter((group) => rank(group) === rank(best)).length > 1) {
+    throw new Error(`${description} contains multiple complete indexless checkpoint groups; select the intended checkpoint files directly`);
+  }
+  return [...best.byIndex.keys()].sort((a, b) => a - b).map((index) => best.byIndex.get(index)!);
 }
 
 export async function loadUploadedWeights(files: Array<{ path: string; file: File }>): Promise<LoadedWeights> {
@@ -192,20 +237,6 @@ function precisionVariant(path: string): string {
   const filename = path.split('/').pop() ?? path;
   const match = filename.match(/(?:^|[._-])(fp16|bf16|fp32)(?=[.-])/i);
   return match?.[1].toLowerCase() ?? 'default';
-}
-
-function consistentShardSet(paths: string[]): string[] {
-  const groups = new Map<string, string[]>();
-  for (const path of paths) {
-    const variant = precisionVariant(path);
-    groups.set(variant, [...(groups.get(variant) ?? []), path]);
-  }
-  if (groups.size <= 1) return paths;
-  for (const variant of ['default', 'fp32', 'fp16', 'bf16']) {
-    const group = groups.get(variant);
-    if (group) return group.sort();
-  }
-  return [...groups.values()][0].sort();
 }
 
 export async function loadRepoWeights(repoId: string, onProgress?: (detail: string) => void): Promise<LoadedWeights> {
