@@ -124,7 +124,9 @@ export async function loadUploadedWeights(files: Array<{ path: string; file: Fil
       if (match) ordered.push(match);
     }
   }
-  for (const path of weightFiles) if (!ordered.includes(path)) ordered.push(path);
+  if (!indexPath) {
+    for (const path of weightFiles) if (!ordered.includes(path)) ordered.push(path);
+  }
 
   const loadedFiles: string[] = [];
   for (const path of ordered) {
@@ -141,18 +143,30 @@ export async function loadRepoWeights(repoId: string, onProgress?: (detail: stri
   if (!metaResponse.ok) throw new Error(`Could not inspect ${repoId} (${metaResponse.status})`);
   const meta = await metaResponse.json() as { siblings?: Array<{ rfilename: string }> };
   const siblings = meta.siblings?.map((s) => s.rfilename) ?? [];
-  let weightFiles = siblings.filter(isSafetensorsPath).filter((p) => !p.includes('consolidated'));
-  if (!weightFiles.length) throw new Error(`${repoId} does not publish .safetensors weights`);
+  const allWeightFiles = siblings.filter(isSafetensorsPath).filter((p) => !p.includes('consolidated'));
+  if (!allWeightFiles.length) throw new Error(`${repoId} does not publish .safetensors weights`);
 
-  const indexPath = weightFiles.find((p) => p.endsWith('.index.json'));
-  const tensors = new Map<string, TensorData>();
-  const loadedFiles: string[] = [];
+  let weightFiles: string[];
+  const indexPath = siblings.find((p) => p.endsWith('.safetensors.index.json'));
   if (indexPath) {
     const indexResponse = await fetch(`https://huggingface.co/${repoId}/resolve/main/${indexPath}`);
+    if (!indexResponse.ok) throw new Error(`Could not download ${indexPath} (${indexResponse.status})`);
     const index = await indexResponse.json() as { weight_map?: Record<string, string> };
-    weightFiles = [...new Set(Object.values(index.weight_map ?? {}))];
+    weightFiles = [...new Set(Object.values(index.weight_map ?? {}))].sort();
+  } else if (allWeightFiles.includes('model.safetensors')) {
+    weightFiles = ['model.safetensors'];
+  } else if (allWeightFiles.length === 1) {
+    weightFiles = allWeightFiles;
+  } else {
+    const canonicalShards = allWeightFiles.filter((path) => !path.includes('/') && /^model(?:-\d{5}-of-\d{5})?\.safetensors$/.test(path)).sort();
+    if (!canonicalShards.length) {
+      throw new Error(`${repoId} publishes multiple safetensors files but no model shard index; refusing to merge unrelated checkpoints`);
+    }
+    weightFiles = canonicalShards;
   }
 
+  const tensors = new Map<string, TensorData>();
+  const loadedFiles: string[] = [];
   for (const [i, path] of weightFiles.entries()) {
     onProgress?.(`Downloading ${path} (${i + 1}/${weightFiles.length})`);
     const response = await fetch(`https://huggingface.co/${repoId}/resolve/main/${path}`);
