@@ -264,7 +264,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var activated = 0.0;
   if (params.mode == 1u) {
     let scaled = x / 1.4142135623730951;
-    let signValue = 1.0;
+    var signValue = 1.0;
     if (scaled < 0.0) { signValue = -1.0; }
     let ax = abs(scaled);
     let t = 1.0 / (1.0 + 0.3275911 * ax);
@@ -374,19 +374,28 @@ export class WebGpuTransformerEngine {
       }
       return module;
     };
-    const pipeline = (code: string) => device.createComputePipeline({
-      layout: 'auto',
-      compute: { module: moduleFor(code), entryPoint: 'main' },
-    });
-    const pipelines: PipelineSet = {
-      matmul: pipeline(MATMUL_WGSL),
-      layerNorm: pipeline(LAYERNORM_WGSL),
-      repack: pipeline(REPACK_WGSL),
-      rotary: pipeline(ROTARY_WGSL),
-      attention: pipeline(ATTENTION_WGSL),
-      gelu: pipeline(GELU_WGSL),
-      add: pipeline(ADD_WGSL),
+    const pipeline = async (label: string, code: string) => {
+      const module = moduleFor(code);
+      const compilation = await module.getCompilationInfo();
+      const errors = compilation.messages.filter((message) => message.type === 'error');
+      if (errors.length) {
+        throw new Error(`${label} shader failed validation: ${errors.map((message) => `${message.lineNum}:${message.linePos} ${message.message}`).join('; ')}`);
+      }
+      return device.createComputePipelineAsync({
+        layout: 'auto',
+        compute: { module, entryPoint: 'main' },
+      });
     };
+    const [matmul, layerNorm, repack, rotary, attention, gelu, add] = await Promise.all([
+      pipeline('matmul', MATMUL_WGSL),
+      pipeline('layerNorm', LAYERNORM_WGSL),
+      pipeline('repack', REPACK_WGSL),
+      pipeline('rotary', ROTARY_WGSL),
+      pipeline('attention', ATTENTION_WGSL),
+      pipeline('gelu', GELU_WGSL),
+      pipeline('add', ADD_WGSL),
+    ]);
+    const pipelines: PipelineSet = { matmul, layerNorm, repack, rotary, attention, gelu, add };
 
     const zeroHidden = new Float32Array(spec.hiddenSize);
     const zeroInter = new Float32Array(spec.intermediateSize);
