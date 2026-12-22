@@ -239,7 +239,45 @@ function precisionVariant(path: string): string {
   return match?.[1].toLowerCase() ?? 'default';
 }
 
-export async function loadRepoWeights(repoId: string, onProgress?: (detail: string) => void): Promise<LoadedWeights> {
+const WEIGHT_CACHE = 'neuron-atlas-weights';
+
+/** Downloads with progress, and keeps a copy so the next visit starts without the wait. */
+async function downloadWeights(url: string, onProgress: (received: number, total: number) => void): Promise<ArrayBuffer> {
+  const cache = await globalThis.caches?.open(WEIGHT_CACHE).catch(() => undefined);
+  const cached = await cache?.match(url).catch(() => undefined);
+  const response = cached ?? await fetch(url);
+  if (!response.ok) throw new Error(`Could not download ${url.split('/').pop()} (${response.status})`);
+  const total = Number(response.headers.get('content-length')) || 0;
+  if (!response.body) return response.arrayBuffer();
+
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  let reported = 0;
+  const reader = response.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    received += value.length;
+    if (received - reported > 1_000_000) {
+      reported = received;
+      onProgress(received, total);
+    }
+  }
+  const bytes = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  if (cache && !cached) {
+    // A full disk or private window is not a reason to fail: the weights are already in memory.
+    await cache.put(url, new Response(bytes, { headers: { 'content-length': String(received) } })).catch(() => {});
+  }
+  return bytes.buffer;
+}
+
+export async function loadRepoWeights(repoId: string, onProgress?: (receivedBytes: number, totalBytes: number) => void): Promise<LoadedWeights> {
   const api = `https://huggingface.co/api/models/${encodeURIComponent(repoId).replace(/%2F/g, '/')}`;
   const metaResponse = await fetch(api);
   if (!metaResponse.ok) throw new Error(`Could not inspect ${repoId} (${metaResponse.status})`);
@@ -268,11 +306,15 @@ export async function loadRepoWeights(repoId: string, onProgress?: (detail: stri
 
   const tensors = new Map<string, TensorData>();
   const loadedFiles: string[] = [];
+  let finished = 0;
   for (const [i, path] of weightFiles.entries()) {
-    onProgress?.(`Downloading ${path} (${i + 1}/${weightFiles.length})`);
-    const response = await fetch(`https://huggingface.co/${repoId}/resolve/main/${path}`);
-    if (!response.ok) throw new Error(`Could not download ${path} (${response.status})`);
-    await parseSafetensors(await response.arrayBuffer(), tensors);
+    const buffer = await downloadWeights(
+      `https://huggingface.co/${repoId}/resolve/main/${path}`,
+      // Shards are close to equal in size, so the first one is a fair guide to the total.
+      (received, total) => onProgress?.(finished + received, total ? finished + total * (weightFiles.length - i) : 0),
+    );
+    finished += buffer.byteLength;
+    await parseSafetensors(buffer, tensors);
     loadedFiles.push(path);
   }
   return { tensors, parameterCount: totalParameters(tensors), files: loadedFiles };

@@ -1,160 +1,225 @@
 import { create } from 'zustand';
-import type { AnalysisResult, NeuronRecord, UploadedFile, WorkerOutMessage } from './types';
+import { decodeSnapshot } from './ml/snapshot';
+import type { Atlas, ModelSource, Reading, WorkerInMessage, WorkerOutMessage } from './types';
 
-export type LayoutMode = 'semantic' | 'architecture';
-export type AnalysisStatus = 'idle' | 'running' | 'complete' | 'error';
+export type EngineState = 'off' | 'loading' | 'ready';
 
-interface ProgressState {
-  stage: string;
-  detail: string;
-  value: number;
+/** What a pointer is resting on. Shared, so a list row and its square on the map light up together. */
+export interface Hover {
+  neuron: number | null;
+  concept: number | null;
 }
 
 interface AtlasState {
-  status: AnalysisStatus;
-  progress: ProgressState;
-  result: AnalysisResult | null;
+  atlas: Atlas | null;
+  engine: EngineState;
+  /** A model being fetched or analysed. The current atlas stays usable meanwhile. */
+  job: { name: string; detail: string; progress: number } | null;
   error: string | null;
-  selectedNeuron: number | null;
-  hoveredNeuron: number | null;
-  layoutMode: LayoutMode;
-  featureFilter: string | null;
-  clusterFilter: number | null;
-  minImportance: number;
-  pointScale: number;
-  analyzeFiles: (files: UploadedFile[]) => void;
-  analyzeRepo: (repoId: string) => void;
-  selectNeuron: (index: number | null) => void;
-  hoverNeuron: (index: number | null) => void;
-  setLayoutMode: (mode: LayoutMode) => void;
-  setFeatureFilter: (feature: string | null) => void;
-  setClusterFilter: (cluster: number | null) => void;
-  setMinImportance: (value: number) => void;
-  setPointScale: (value: number) => void;
-  reset: () => void;
+
+  /** Where the reader is. Mirrored in the URL, so Back works and places can be shared. */
+  concept: number | null;
+  neuron: number | null;
+  hover: Hover;
+
+  reading: Reading | null;
+  token: number;
+  readingBusy: boolean;
+
+  openExample: () => Promise<void>;
+  openModel: (source: ModelSource) => void;
+  cancelJob: () => void;
+  read: (text: string) => void;
+  clearReading: () => void;
+  setToken: (token: number) => void;
+  go: (place: { concept?: number | null; neuron?: number | null }) => void;
+  setHover: (hover: Partial<Hover>) => void;
+  dismissError: () => void;
 }
 
 let worker: Worker | null = null;
+/** Where the weights for the atlas on screen can be found. */
+let source: ModelSource = { kind: 'repo', repoId: 'distilgpt2' };
+let waitingText: string | null = null;
+let readId = 0;
 
-function stopWorker() {
-  worker?.terminate();
-  worker = null;
+const NOWHERE = { concept: null, neuron: null, hover: { neuron: null, concept: null } };
+const NO_READING = { reading: null, token: 0, readingBusy: false };
+
+export function sourceLabel(from: ModelSource): string {
+  if (from.kind === 'repo') return from.repoId;
+  const parts = from.files[0]?.path.split('/').filter(Boolean) ?? [];
+  return parts.length > 1 ? parts[0] : 'Local model';
 }
 
-export const useAtlasStore = create<AtlasState>((set, get) => ({
-  status: 'idle',
-  progress: { stage: 'idle', detail: 'Drop in a safetensors model to begin', value: 0 },
-  result: null,
-  error: null,
-  selectedNeuron: null,
-  hoveredNeuron: null,
-  layoutMode: 'semantic',
-  featureFilter: null,
-  clusterFilter: null,
-  minImportance: 0,
-  pointScale: 1,
+export function neuronName(atlas: Atlas, neuron: number): string {
+  const size = atlas.model.intermediateSize;
+  return `L${Math.floor(neuron / size)}.${neuron % size}`;
+}
 
-  analyzeFiles(files) {
-    if (!files.length) return;
-    stopWorker();
-    set({
-      status: 'running',
-      error: null,
-      result: null,
-      selectedNeuron: null,
-      hoveredNeuron: null,
-      progress: { stage: 'starting', detail: 'Preparing local files', value: 0 },
-    });
-    worker = new Worker(new URL('./workers/neuronWorker.ts', import.meta.url), { type: 'module' });
-    worker.onmessage = (event: MessageEvent<WorkerOutMessage>) => {
+export function placeToHash(atlas: Atlas, concept: number | null, neuron: number | null): string {
+  const parts: string[] = [];
+  if (concept !== null) parts.push(atlas.concepts[concept].id);
+  if (neuron !== null) parts.push(neuronName(atlas, neuron));
+  return parts.length ? `#${parts.join('/')}` : '';
+}
+
+export function parseNeuron(atlas: Atlas, text: string): number | null {
+  const match = /^\s*(?:l(?:ayer)?\s*)?(\d+)[\s.,/:]+(?:n(?:euron)?\s*)?(\d+)\s*$/i.exec(text);
+  if (!match) return null;
+  const layer = Number(match[1]);
+  const unit = Number(match[2]);
+  if (layer >= atlas.model.layerCount || unit >= atlas.model.intermediateSize) return null;
+  return layer * atlas.model.intermediateSize + unit;
+}
+
+export function hashToPlace(atlas: Atlas, hash: string): { concept: number | null; neuron: number | null } {
+  let concept: number | null = null;
+  let neuron: number | null = null;
+  for (const part of decodeURIComponent(hash.replace(/^#/, '')).split('/')) {
+    const index = atlas.concepts.findIndex((item) => item.id === part);
+    if (index >= 0) concept = index;
+    else neuron = parseNeuron(atlas, part) ?? neuron;
+  }
+  // A concept view only draws its own neurons, so follow the neuron if they differ.
+  if (concept !== null && neuron !== null) concept = atlas.concept[neuron];
+  return { concept, neuron };
+}
+
+export const useAtlas = create<AtlasState>((set, get) => {
+  const send = (message: WorkerInMessage) => worker?.postMessage(message);
+
+  const stop = () => {
+    worker?.terminate();
+    worker = null;
+  };
+
+  const start = (from: ModelSource, baseline?: Atlas['baseline']) => {
+    stop();
+    set({ engine: 'loading', error: null, job: { name: sourceLabel(from), detail: 'Starting', progress: 0 } });
+    const mine = new Worker(new URL('./workers/neuronWorker.ts', import.meta.url), { type: 'module' });
+    worker = mine;
+    const fail = (error: string) => {
+      stop();
+      waitingText = null;
+      set({ engine: 'off', job: null, readingBusy: false, error });
+    };
+    mine.onerror = (event) => fail(event.message || 'The analysis stopped unexpectedly. The browser may have run out of memory.');
+    mine.onmessage = (event: MessageEvent<WorkerOutMessage>) => {
       const message = event.data;
-      if (message.type === 'progress') {
-        set({ progress: { stage: message.stage, detail: message.detail, value: message.progress } });
-      } else if (message.type === 'result') {
-        set({ status: 'complete', result: message.result, progress: { stage: 'done', detail: 'Analysis complete', value: 1 } });
-        stopWorker();
-      } else {
-        set({ status: 'error', error: message.error });
-        stopWorker();
+      switch (message.type) {
+        case 'progress':
+          set((s) => ({ job: s.job && { ...s.job, detail: message.detail, progress: message.progress } }));
+          break;
+        case 'atlas':
+          source = from;
+          history.replaceState(null, '', location.pathname + location.search);
+          set({ atlas: message.atlas, engine: 'ready', job: null, ...NOWHERE, ...NO_READING });
+          break;
+        case 'ready':
+          set({ engine: 'ready', job: null });
+          if (waitingText !== null) {
+            const text = waitingText;
+            waitingText = null;
+            get().read(text);
+          }
+          break;
+        case 'reading':
+          if (message.id === readId) {
+            set({ reading: message.reading, token: message.reading.tokens.length - 1, readingBusy: false });
+          }
+          break;
+        case 'read-error':
+          if (message.id === readId) set({ readingBusy: false, error: message.error });
+          break;
+        case 'error':
+          fail(message.error);
       }
     };
-    worker.onerror = (event) => {
-      set({ status: 'error', error: event.message || 'Analysis worker failed' });
-      stopWorker();
-    };
-    worker.postMessage({ type: 'analyze-files', files, maxSequence: 64 });
-  },
+    send({ type: 'load', source: from, baseline });
+  };
 
-  analyzeRepo(repoId) {
-    const clean = repoId.trim();
-    if (!clean) return;
-    stopWorker();
-    set({
-      status: 'running',
-      error: null,
-      result: null,
-      selectedNeuron: null,
-      hoveredNeuron: null,
-      progress: { stage: 'starting', detail: `Preparing ${clean}`, value: 0 },
-    });
-    worker = new Worker(new URL('./workers/neuronWorker.ts', import.meta.url), { type: 'module' });
-    worker.onmessage = (event: MessageEvent<WorkerOutMessage>) => {
-      const message = event.data;
-      if (message.type === 'progress') {
-        set({ progress: { stage: message.stage, detail: message.detail, value: message.progress } });
-      } else if (message.type === 'result') {
-        set({ status: 'complete', result: message.result, progress: { stage: 'done', detail: 'Analysis complete', value: 1 } });
-        stopWorker();
-      } else {
-        set({ status: 'error', error: message.error });
-        stopWorker();
+  return {
+    atlas: null,
+    engine: 'off',
+    job: null,
+    error: null,
+    ...NOWHERE,
+    ...NO_READING,
+
+    async openExample() {
+      try {
+        const response = await fetch(`${import.meta.env.BASE_URL}example.atlas`);
+        if (!response.ok) throw new Error(`The example atlas could not be loaded (${response.status}).`);
+        const atlas = decodeSnapshot(await response.arrayBuffer());
+        set({ atlas, ...hashToPlace(atlas, location.hash) });
+      } catch (error) {
+        set({ error: error instanceof Error ? error.message : String(error) });
       }
-    };
-    worker.onerror = (event) => {
-      set({ status: 'error', error: event.message || 'Analysis worker failed' });
-      stopWorker();
-    };
-    worker.postMessage({ type: 'analyze-repo', repoId: clean, maxSequence: 64 });
-  },
+    },
+    openModel(from) {
+      waitingText = null;
+      // Readings belong to the engine that is about to be replaced.
+      set(NO_READING);
+      start(from);
+    },
+    cancelJob() {
+      stop();
+      waitingText = null;
+      set({ job: null, engine: 'off', readingBusy: false });
+    },
+    read(text) {
+      const { atlas, engine, job } = get();
+      if (!atlas || !text.trim()) return;
+      if (engine === 'ready') {
+        readId++;
+        set({ readingBusy: true, error: null });
+        send({ type: 'read', id: readId, text });
+        return;
+      }
+      if (job) return;
+      waitingText = text;
+      set({ readingBusy: true });
+      start(source, atlas.baseline);
+    },
+    clearReading() {
+      readId++;
+      set(NO_READING);
+    },
+    setToken(token) {
+      set({ token });
+    },
+    go(place) {
+      const { atlas, concept, neuron } = get();
+      if (!atlas) return;
+      const next = {
+        concept: place.concept === undefined ? concept : place.concept,
+        neuron: place.neuron === undefined ? neuron : place.neuron,
+      };
+      if (next.concept !== null && next.neuron !== null) next.concept = atlas.concept[next.neuron];
+      if (next.concept === concept && next.neuron === neuron) return;
+      const url = location.pathname + location.search + placeToHash(atlas, next.concept, next.neuron);
+      // Stepping from neuron to neuron is one visit, or Back would replay every arrow key.
+      if (neuron !== null && next.neuron !== null) history.replaceState(null, '', url);
+      else history.pushState(null, '', url);
+      set({ ...next, hover: { neuron: null, concept: null } });
+    },
+    setHover(hover) {
+      const now = get().hover;
+      const next = { ...now, ...hover };
+      if (next.neuron !== now.neuron || next.concept !== now.concept) set({ hover: next });
+    },
+    dismissError() {
+      set({ error: null });
+    },
+  };
+});
 
-  selectNeuron(index) {
-    set({ selectedNeuron: index });
-  },
-  hoverNeuron(index) {
-    if (get().hoveredNeuron !== index) set({ hoveredNeuron: index });
-  },
-  setLayoutMode(mode) {
-    set({ layoutMode: mode });
-  },
-  setFeatureFilter(feature) {
-    set({ featureFilter: feature, clusterFilter: null });
-  },
-  setClusterFilter(cluster) {
-    set({ clusterFilter: cluster, featureFilter: null });
-  },
-  setMinImportance(value) {
-    set({ minImportance: value });
-  },
-  setPointScale(value) {
-    set({ pointScale: value });
-  },
-  reset() {
-    stopWorker();
-    set({
-      status: 'idle',
-      progress: { stage: 'idle', detail: 'Drop in a safetensors model to begin', value: 0 },
-      result: null,
-      error: null,
-      selectedNeuron: null,
-      hoveredNeuron: null,
-      featureFilter: null,
-      clusterFilter: null,
-      minImportance: 0,
-    });
-  },
-}));
-
-export function selectedNeuronRecord(result: AnalysisResult | null, index: number | null): NeuronRecord | null {
-  if (!result || index === null) return null;
-  return result.neurons[index] ?? null;
+export function followHistory(): () => void {
+  const sync = () => {
+    const { atlas } = useAtlas.getState();
+    if (atlas) useAtlas.setState(hashToPlace(atlas, location.hash));
+  };
+  window.addEventListener('popstate', sync);
+  return () => window.removeEventListener('popstate', sync);
 }

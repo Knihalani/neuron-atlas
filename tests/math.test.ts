@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { CpuTransformerEngine, layerNormRows } from '../src/ml/cpuEngine';
-import { jacobiEigen, kmeans, projectPca, zScoreMatrix } from '../src/ml/analysisMath';
 import { arrangeWeights, modelSpecFromConfig } from '../src/ml/model';
 import { loadUploadedWeights } from '../src/ml/safetensors';
 import type { TensorData } from '../src/types';
@@ -67,34 +66,6 @@ function syntheticGpt2() {
     const mean = output.slice(row * 4, row * 4 + 4).reduce((a, b) => a + b, 0) / 4;
     assert.ok(Math.abs(mean) < 1e-5);
   }
-}
-
-{
-  const matrix = Float32Array.from([
-    10, 0, 0.2,
-    9.8, 0.1, 0,
-    -10, 0, -0.1,
-    -9.7, 0.2, 0,
-  ]);
-  const result = kmeans(matrix, 4, 3, 2, 20);
-  assert.equal(result.assignments[0], result.assignments[1]);
-  assert.equal(result.assignments[2], result.assignments[3]);
-  assert.notEqual(result.assignments[0], result.assignments[2]);
-}
-
-{
-  const covariance = Float32Array.from([2, 0, 0, 0, 1, 0, 0, 0, 0.5]);
-  const eigen = jacobiEigen(covariance, 3, 20);
-  assert.ok(Math.abs(eigen.values[0] - 2) < 1e-4);
-  const projected = projectPca(Float32Array.from([1, 0, 0, 0, 1, 0, 2, 0, 0]), 3, 3, 3);
-  assert.equal(projected.length, 9);
-  assert.ok([...projected].every(Number.isFinite));
-}
-
-{
-  const z = zScoreMatrix(Float32Array.from([1, 2, 3, 10, 20, 30]), 2, 3);
-  assert.ok([...z].every(Number.isFinite));
-  assert.ok(z[2] > z[0]);
 }
 
 {

@@ -1,25 +1,24 @@
 /// <reference lib="webworker" />
 import { AutoTokenizer, PreTrainedTokenizer, env } from '@huggingface/transformers';
-import { FEATURES, PROBES, featureById } from '../probes';
-import type { AnalysisResult, ClusterRecord, ModelSpec, NeuronRecord, Probe, UploadedFile, WorkerInMessage } from '../types';
-import { loadRepoWeights, loadUploadedWeights } from '../ml/safetensors';
-import { arrangeWeights, modelSpecFromConfig, type RuntimeWeights } from '../ml/model';
+import { PROBES } from '../probes';
+import type { ModelSource, ModelSpec, UploadedFile, WorkerInMessage, WorkerOutMessage } from '../types';
+import { buildAtlas, measureBaseline, outputNorms, toResponses, type Baseline } from '../ml/analyze';
 import { CpuTransformerEngine } from '../ml/cpuEngine';
+import { arrangeWeights, modelSpecFromConfig } from '../ml/model';
+import { loadRepoWeights, loadUploadedWeights } from '../ml/safetensors';
 import { WebGpuTransformerEngine } from '../ml/webgpuEngine';
-import { kmeans, projectPca, standardizeColumns, zScoreMatrix } from '../ml/analysisMath';
 
-interface Engine {
-  backend: 'webgpu' | 'cpu';
-  forward(inputIds: number[]): Promise<{ activations: Float32Array }> | { activations: Float32Array };
-}
+const MAX_TOKENS = 64;
 
-function post(message: unknown) {
+function post(message: WorkerOutMessage) {
   (self as DedicatedWorkerGlobalScope).postMessage(message);
 }
 
-function progress(stage: string, detail: string, value: number) {
-  post({ type: 'progress', stage, detail, progress: Math.max(0, Math.min(1, value)) });
+function progress(detail: string, value: number) {
+  post({ type: 'progress', detail, progress: Math.max(0, Math.min(1, value)) });
 }
+
+const megabytes = (bytes: number) => Math.round(bytes / 1e6).toLocaleString('en-US');
 
 function cleanRelativePath(path: string): string {
   const normalized = path.replace(/\\/g, '/').replace(/^\.?\//, '');
@@ -83,7 +82,7 @@ async function readUploadedConfig(files: UploadedFile[]): Promise<Record<string,
 
 async function readRepoConfig(repoId: string): Promise<Record<string, unknown>> {
   const response = await fetch(`https://huggingface.co/${repoId}/resolve/main/config.json`);
-  if (!response.ok) throw new Error(`Could not download config.json for ${repoId}`);
+  if (!response.ok) throw new Error(`Hugging Face has no readable model called “${repoId}”. Check the spelling, including the owner before the slash.`);
   return response.json() as Promise<Record<string, unknown>>;
 }
 
@@ -133,256 +132,116 @@ function encodePrompt(tokenizer: Awaited<ReturnType<typeof loadTokenizer>>, text
   return encoded.slice(0, maxSequence);
 }
 
-function groupsByFeature(probes: Probe[]): Map<string, { positive: number[]; negative: number[] }> {
-  const groups = new Map<string, { positive: number[]; negative: number[] }>();
-  for (const feature of FEATURES) groups.set(feature.id, { positive: [], negative: [] });
-  probes.forEach((probe, index) => {
-    const group = groups.get(probe.feature);
-    if (!group) return;
-    if (probe.polarity === 1) group.positive.push(index);
-    else group.negative.push(index);
-  });
-  return groups;
+interface Session {
+  spec: ModelSpec;
+  engine: CpuTransformerEngine | WebGpuTransformerEngine;
+  tokenizer: Awaited<ReturnType<typeof loadTokenizer>>;
+  baseline: Baseline;
+  maxTokens: number;
 }
 
-function meanAt(matrix: Float32Array, row: number, cols: number, indexes: number[]): number {
-  if (!indexes.length) return 0;
-  let sum = 0;
-  for (const index of indexes) sum += matrix[row * cols + index];
-  return sum / indexes.length;
+let session: Session | null = null;
+
+function sourceName(source: ModelSource): string {
+  if (source.kind === 'repo') return source.repoId;
+  const folder = source.files[0]?.path.split('/').filter(Boolean);
+  return folder && folder.length > 1 ? folder[0] : 'Local model';
 }
 
-function dotRange(a: Float32Array, aOffset: number, b: Float32Array, bOffset: number, count: number): number {
-  let sum = 0;
-  for (let i = 0; i < count; i++) sum += a[aOffset + i] * b[bOffset + i];
-  return sum;
-}
-
-function neuronDownNorm(weights: RuntimeWeights, spec: ModelSpec, layer: number, unit: number): number {
-  const down = weights.layers[layer].downWeight;
-  const offset = unit * spec.hiddenSize;
-  let sum = 0;
-  for (let i = 0; i < spec.hiddenSize; i++) sum += down[offset + i] * down[offset + i];
-  return Math.sqrt(sum);
-}
-
-function analyzeActivations(
-  activationMatrix: Float32Array,
-  probeMatrix: Float32Array,
-  probes: Probe[],
-  spec: ModelSpec,
-  weights: RuntimeWeights,
-  elapsedMs: number,
-  backend: 'webgpu' | 'cpu',
-  warnings: string[],
-): AnalysisResult {
-  const neuronCount = spec.layerCount * spec.intermediateSize;
-  const probeCount = probes.length;
-  const featureCount = FEATURES.length;
-  const z = zScoreMatrix(activationMatrix, neuronCount, probeCount);
-  const featureMatrix = new Float32Array(neuronCount * featureCount);
-  const groups = groupsByFeature(probes);
-
-  FEATURES.forEach((feature, featureIndex) => {
-    const group = groups.get(feature.id)!;
-    for (let neuron = 0; neuron < neuronCount; neuron++) {
-      const positive = meanAt(z, neuron, probeCount, group.positive);
-      const negative = meanAt(z, neuron, probeCount, group.negative);
-      featureMatrix[neuron * featureCount + featureIndex] = positive - negative;
-    }
-  });
-
-  const standardizedProfiles = standardizeColumns(featureMatrix, neuronCount, featureCount);
-  const clusterCount = Math.max(6, Math.min(18, Math.round(Math.sqrt(neuronCount / 90))));
-  const clustered = kmeans(standardizedProfiles, neuronCount, featureCount, clusterCount);
-  const semanticPositions = projectPca(standardizedProfiles, neuronCount, featureCount, 3);
-
-  const neurons: NeuronRecord[] = new Array(neuronCount);
-  const directNorms = new Float32Array(neuronCount);
-  let maxDirect = 1e-9;
-  for (let neuron = 0; neuron < neuronCount; neuron++) {
-    const layer = Math.floor(neuron / spec.intermediateSize);
-    const unit = neuron % spec.intermediateSize;
-    const norm = neuronDownNorm(weights, spec, layer, unit);
-    directNorms[neuron] = norm;
-    if (norm > maxDirect) maxDirect = norm;
-  }
-
-  let maxImportance = 1e-9;
-  const importanceRaw = new Float32Array(neuronCount);
-  const activationMeanAbs = new Float32Array(neuronCount);
-  for (let neuron = 0; neuron < neuronCount; neuron++) {
-    let meanAbs = 0;
-    let sum = 0;
-    let sumSquares = 0;
-    for (let probeIndex = 0; probeIndex < probeCount; probeIndex++) {
-      const activation = activationMatrix[neuron * probeCount + probeIndex];
-      meanAbs += Math.abs(activation);
-      sum += activation;
-      sumSquares += activation * activation;
-    }
-    const mean = sum / probeCount;
-    const variance = Math.max(0, sumSquares / probeCount - mean * mean);
-    importanceRaw[neuron] = Math.sqrt(variance);
-    activationMeanAbs[neuron] = meanAbs / probeCount;
-    maxImportance = Math.max(maxImportance, importanceRaw[neuron]);
-  }
-
-  const golden = 2.399963229728653;
-  for (let neuron = 0; neuron < neuronCount; neuron++) {
-    const layer = Math.floor(neuron / spec.intermediateSize);
-    const unit = neuron % spec.intermediateSize;
-    const profile = featureMatrix.slice(neuron * featureCount, neuron * featureCount + featureCount);
-    const ranked = FEATURES.map((feature, index) => ({ feature: feature.id, score: profile[index] }))
-      .sort((a, b) => Math.abs(b.score) - Math.abs(a.score));
-    const best = ranked[0];
-    const bestSpec = featureById(best.feature);
-    const magnitude = Math.abs(best.score);
-    let energy = 0;
-    for (const item of ranked) energy += item.score * item.score;
-    const specificity = magnitude / (Math.sqrt(energy) || 1);
-    const direction = best.score >= 0 ? 'selective' : 'suppressive';
-    const importance = importanceRaw[neuron] / maxImportance;
-    const causal = Math.min(1, (directNorms[neuron] / maxDirect) * (0.35 + 0.65 * Math.min(1, activationMeanAbs[neuron] / 2)));
-    const px = semanticPositions[neuron * 3] * 18;
-    const py = semanticPositions[neuron * 3 + 1] * 18;
-    const pz = semanticPositions[neuron * 3 + 2] * 18;
-    const layerX = spec.layerCount === 1 ? 0 : (layer / (spec.layerCount - 1) - 0.5) * 34;
-    const angle = unit * golden;
-    const ring = Math.sqrt((unit % Math.max(2, spec.intermediateSize)) / spec.intermediateSize) * 5.6;
-    const architecturePosition: [number, number, number] = [layerX, Math.cos(angle) * ring, Math.sin(angle) * ring];
-
-    const probeRank = probes.map((probe, probeIndex) => ({
-      probe: probe.prompt,
-      activation: z[neuron * probeCount + probeIndex],
-      feature: probe.feature,
-    })).sort((a, b) => Math.abs(b.activation) - Math.abs(a.activation)).slice(0, 5);
-
-    neurons[neuron] = {
-      index: neuron,
-      layer,
-      unit,
-      label: `${bestSpec.label} ${direction}`,
-      cluster: clustered.assignments[neuron],
-      confidence: Math.min(1, magnitude / 2.5) * (0.35 + 0.65 * specificity),
-      importance,
-      specificity,
-      causalScore: causal,
-      position: [px, py, pz],
-      architecturePosition,
-      profile,
-      topFeatures: ranked.slice(0, 4),
-      topProbes: probeRank,
-    };
-  }
-
-  const clusters: ClusterRecord[] = [];
-  for (let cluster = 0; cluster < clusterCount; cluster++) {
-    const members = neurons.filter((neuron) => neuron.cluster === cluster);
-    if (!members.length) continue;
-    const meanProfile = new Float32Array(featureCount);
-    const center: [number, number, number] = [0, 0, 0];
-    for (const member of members) {
-      center[0] += member.position[0] / members.length;
-      center[1] += member.position[1] / members.length;
-      center[2] += member.position[2] / members.length;
-      for (let f = 0; f < featureCount; f++) meanProfile[f] += member.profile[f] / members.length;
-    }
-    const ranked = FEATURES.map((feature, index) => ({ feature: feature.id, score: meanProfile[index] }))
-      .sort((a, b) => Math.abs(b.score) - Math.abs(a.score));
-    const dominant = featureById(ranked[0].feature);
-    const second = featureById(ranked[1].feature);
-    clusters.push({
-      id: cluster,
-      label: `${dominant.label}${second && Math.abs(ranked[1].score) > Math.abs(ranked[0].score) * 0.55 ? ` / ${second.label}` : ''}`,
-      size: members.length,
-      hue: dominant.hue,
-      center,
-      topFeatures: ranked.slice(0, 4),
-    });
-  }
-
-  return {
-    model: spec,
-    neurons,
-    clusters,
-    features: FEATURES,
-    probeCount,
-    elapsedMs,
-    backend,
-    warnings,
-  };
-}
-
-async function analyze(input: WorkerInMessage) {
-  const started = performance.now();
+async function load(source: ModelSource, known?: Baseline) {
   const warnings: string[] = [];
-  const uploaded = input.type === 'analyze-files' ? input.files : null;
-  const repoId = input.type === 'analyze-repo' ? input.repoId : 'uploaded/model';
-  progress('inspect', 'Reading model card and configuration', 0.02);
+  const files = source.kind === 'files' ? source.files : null;
+  const name = sourceName(source);
+  progress(files ? 'Reading the model files' : `Finding ${name}`, 0.01);
 
-  const [config, weightsResult] = await Promise.all([
-    uploaded ? readUploadedConfig(uploaded) : readRepoConfig(repoId),
-    uploaded ? loadUploadedWeights(uploaded) : loadRepoWeights(repoId, (detail) => progress('weights', detail, 0.12)),
-  ]);
+  const config = files ? await readUploadedConfig(files) : await readRepoConfig(name);
+  const loaded = files
+    ? await loadUploadedWeights(files)
+    : await loadRepoWeights(name, (received, total) => progress(
+      total ? `Downloading weights, ${megabytes(received)} of ${megabytes(total)} MB` : `Downloading weights, ${megabytes(received)} MB`,
+      total ? 0.02 + 0.5 * (received / total) : 0.2,
+    ));
 
-  const spec = modelSpecFromConfig(config, weightsResult.parameterCount, repoId);
-  if (spec.parameterCount > 110_000_000) {
-    warnings.push(`${(spec.parameterCount / 1e6).toFixed(1)}M parameters is above the 100M target; analysis may exceed browser memory.`);
+  const spec = modelSpecFromConfig(config, loaded.parameterCount, name);
+  if (spec.parameterCount > 160_000_000) {
+    warnings.push(`This model has ${(spec.parameterCount / 1e6).toFixed(0)}M parameters. Models over about 160M can run out of browser memory.`);
   }
-  progress('weights', `Arranging ${(spec.parameterCount / 1e6).toFixed(1)}M parameters`, 0.24);
-  const runtimeWeights = arrangeWeights(spec, weightsResult.tensors);
+  progress('Preparing the weights', 0.54);
+  const weights = arrangeWeights(spec, loaded.tensors);
+  progress('Loading the tokenizer', 0.57);
+  const tokenizer = await loadTokenizer(files, name);
 
-  progress('tokenizer', 'Loading tokenizer locally', 0.31);
-  const tokenizer = await loadTokenizer(uploaded, repoId);
-
-  progress('engine', 'Starting WebGPU inference engine', 0.38);
-  let engine: Engine;
+  progress('Starting the model', 0.6);
+  let engine: Session['engine'];
   try {
-    engine = await WebGpuTransformerEngine.create(spec, runtimeWeights) as Engine;
-  } catch (error) {
-    warnings.push(`WebGPU unavailable (${error instanceof Error ? error.message : String(error)}); using the much slower CPU fallback.`);
-    engine = new CpuTransformerEngine(spec, runtimeWeights) as Engine;
+    engine = await WebGpuTransformerEngine.create(spec, weights);
+    // A driver that miscalculates would otherwise fill the whole atlas with NaN and look like a real result.
+    const trial = await engine.forward(encodePrompt(tokenizer, PROBES[0].prompt, MAX_TOKENS));
+    if (!trial.activations.every(Number.isFinite)) throw new Error('The GPU returned invalid numbers');
+  } catch {
+    warnings.push('WebGPU isn’t usable in this browser, so the model runs on the CPU. It works, but it is slower.');
+    engine = new CpuTransformerEngine(spec, weights);
+  }
+  const maxTokens = Math.min(MAX_TOKENS, spec.maxSequence);
+
+  if (known) {
+    session = { spec, engine, tokenizer, baseline: known, maxTokens };
+    post({ type: 'ready', backend: engine.backend });
+    return;
   }
 
-  const probes = PROBES.slice(0, input.probeLimit ?? PROBES.length);
-  const maxSequence = Math.min(input.maxSequence ?? 64, 64, spec.maxSequence);
-  const neuronCount = spec.layerCount * spec.intermediateSize;
-  const activationMatrix = new Float32Array(neuronCount * probes.length);
-  const probeMatrix = new Float32Array(probes.length);
-
-  for (const [probeIndex, probe] of probes.entries()) {
-    progress('probe', `Running probe ${probeIndex + 1}/${probes.length}: ${featureById(probe.feature).label}`, 0.42 + 0.46 * (probeIndex / probes.length));
-    const tokens = encodePrompt(tokenizer, probe.prompt, maxSequence);
-    if (!tokens.length) throw new Error(`Tokenizer produced no tokens for probe ${probe.id}`);
-    const result = await engine.forward(tokens);
-    if (result.activations.length !== neuronCount) {
-      throw new Error(`Engine returned ${result.activations.length} activations, expected ${neuronCount}`);
-    }
-    for (let neuron = 0; neuron < neuronCount; neuron++) {
-      activationMatrix[neuron * probes.length + probeIndex] = result.activations[neuron];
-    }
-    probeMatrix[probeIndex] = tokens.length;
+  const neurons = spec.layerCount * spec.intermediateSize;
+  const activations = new Float32Array(neurons * PROBES.length);
+  for (const [p, probe] of PROBES.entries()) {
+    progress(`Reading test sentence ${p + 1} of ${PROBES.length}`, 0.62 + 0.35 * (p / PROBES.length));
+    const tokens = encodePrompt(tokenizer, probe.prompt, maxTokens);
+    if (!tokens.length) throw new Error(`The tokenizer produced nothing for “${probe.prompt}”.`);
+    const captured = (await engine.forward(tokens)).activations;
+    if (captured.length !== neurons) throw new Error(`Expected ${neurons} activations but the model returned ${captured.length}.`);
+    for (let n = 0; n < neurons; n++) activations[n * PROBES.length + p] = captured[n];
   }
 
-  progress('analyze', 'Scoring, clustering, and embedding neuron effects', 0.91);
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  const result = analyzeActivations(
-    activationMatrix,
-    probeMatrix,
-    probes,
-    spec,
-    runtimeWeights,
-    performance.now() - started,
-    engine.backend,
+  progress('Sorting neurons by concept', 0.98);
+  const baseline = measureBaseline(activations, neurons, PROBES.length);
+  const atlas = buildAtlas({
+    model: spec,
+    responses: toResponses(activations, neurons, PROBES.length, baseline),
+    norms: outputNorms(weights, spec),
+    baseline,
+    backend: engine.backend,
     warnings,
-  );
-  progress('done', 'Analysis complete', 1);
-  post({ type: 'result', result });
+  });
+  session = { spec, engine, tokenizer, baseline, maxTokens };
+  post({ type: 'atlas', atlas });
 }
+
+/** Responses at every token. The model is causal, so each one reflects only the words up to that point. */
+async function read(id: number, text: string) {
+  if (!session) throw new Error('The model is not loaded yet.');
+  const { engine, tokenizer, baseline, spec, maxTokens } = session;
+  const ids = encodePrompt(tokenizer, text, maxTokens);
+  if (!ids.length) throw new Error('Type at least one word.');
+  const neurons = spec.layerCount * spec.intermediateSize;
+  const raw = (await engine.forward(ids, true)).tokenActivations!;
+  for (let t = 0; t < ids.length; t++) {
+    for (let n = 0; n < neurons; n++) raw[t * neurons + n] = (raw[t * neurons + n] - baseline.mean[n]) / baseline.sd[n];
+  }
+  const tokens = ids.map((token) => tokenizer.decode([token]));
+  post({ type: 'reading', id, reading: { text, tokens, responses: raw } });
+}
+
+const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+// One job at a time: the WebGPU engine shares its buffers between passes.
+let queue: Promise<void> = Promise.resolve();
 
 self.onmessage = (event: MessageEvent<WorkerInMessage>) => {
-  analyze(event.data).catch((error) => {
-    post({ type: 'error', error: error instanceof Error ? error.message : String(error) });
+  const message = event.data;
+  queue = queue.then(async () => {
+    if (message.type === 'load') {
+      await load(message.source, message.baseline).catch((error) => post({ type: 'error', error: messageOf(error) }));
+    } else {
+      await read(message.id, message.text).catch((error) => post({ type: 'read-error', id: message.id, error: messageOf(error) }));
+    }
   });
 };

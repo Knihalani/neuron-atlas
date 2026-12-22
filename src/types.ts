@@ -36,59 +36,51 @@ export interface FeatureSpec {
   id: string;
   label: string;
   description: string;
-  hue: number;
 }
 
-export interface NeuronRecord {
-  index: number;
-  layer: number;
-  unit: number;
-  label: string;
-  cluster: number;
-  confidence: number;
-  importance: number;
-  specificity: number;
-  causalScore: number;
-  position: [number, number, number];
-  architecturePosition: [number, number, number];
-  profile: Float32Array;
-  topFeatures: Array<{ feature: string; score: number }>;
-  topProbes: Array<{ probe: string; activation: number; feature: string }>;
-}
-
-export interface ClusterRecord {
-  id: number;
-  label: string;
-  size: number;
-  hue: number;
-  center: [number, number, number];
-  topFeatures: Array<{ feature: string; score: number }>;
-}
-
-export interface AnalysisResult {
+/** Everything measured about one model. Arrays are indexed by neuron: `layer * intermediateSize + unit`. */
+export interface Atlas {
   model: ModelSpec;
-  neurons: NeuronRecord[];
-  clusters: ClusterRecord[];
-  features: FeatureSpec[];
-  probeCount: number;
-  elapsedMs: number;
-  backend: 'webgpu' | 'cpu';
+  neuronCount: number;
+  probes: Probe[];
+  pairs: Array<{ concept: number; withConcept: number; without: number }>;
+  concepts: FeatureSpec[];
+  /** neurons × probes, in standard deviations from the neuron's own average. */
+  responses: Float32Array;
+  /** neurons × concepts: response with the concept minus response without it. */
+  scores: Float32Array;
+  /** The concept each neuron separates most strongly, and by how much. */
+  concept: Uint8Array;
+  score: Float32Array;
+  /** 1 when every sentence pair for that concept clearly moves the neuron the same way. */
+  consistent: Uint8Array;
+  norms: Float32Array;
+  outputRank: Float32Array;
+  baseline: { mean: Float32Array; sd: Float32Array };
+  backend: 'webgpu' | 'cpu' | 'example';
   warnings: string[];
 }
 
+/** The model's response to a sentence the reader typed, at every token. */
+export interface Reading {
+  text: string;
+  tokens: string[];
+  /** tokens × neurons, in the same units as `Atlas.responses`. */
+  responses: Float32Array;
+}
+
+export type ModelSource =
+  | { kind: 'repo'; repoId: string }
+  | { kind: 'files'; files: UploadedFile[] };
+
 export type WorkerInMessage =
   | {
-      type: 'analyze-files';
-      files: UploadedFile[];
-      maxSequence?: number;
-      probeLimit?: number;
+      type: 'load';
+      source: ModelSource;
+      /** When the atlas is already known, only the engine is started. */
+      baseline?: { mean: Float32Array; sd: Float32Array };
     }
-  | {
-      type: 'analyze-repo';
-      repoId: string;
-      maxSequence?: number;
-      probeLimit?: number;
-    };
+  | { type: 'read'; id: number; text: string };
 
 export interface UploadedFile {
   path: string;
@@ -96,17 +88,9 @@ export interface UploadedFile {
 }
 
 export type WorkerOutMessage =
-  | {
-      type: 'progress';
-      stage: string;
-      detail: string;
-      progress: number;
-    }
-  | {
-      type: 'result';
-      result: AnalysisResult;
-    }
-  | {
-      type: 'error';
-      error: string;
-    };
+  | { type: 'progress'; detail: string; progress: number }
+  | { type: 'atlas'; atlas: Atlas }
+  | { type: 'ready'; backend: 'webgpu' | 'cpu' }
+  | { type: 'reading'; id: number; reading: Reading }
+  | { type: 'read-error'; id: number; error: string }
+  | { type: 'error'; error: string };

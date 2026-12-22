@@ -272,7 +272,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let erf = signValue * (1.0 - polynomial * exp(-ax * ax));
     activated = 0.5 * x * (1.0 + erf);
   } else {
-    activated = 0.5 * x * (1.0 + tanh(inner));
+    // Some drivers compute tanh from exp() and return NaN for large inputs; it is 1 well before 20.
+    activated = 0.5 * x * (1.0 + tanh(clamp(inner, -20.0, 20.0)));
   }
   outputY[index] = activated;
   let row = index / params.intermediate;
@@ -521,15 +522,19 @@ export class WebGpuTransformerEngine {
     this.device.queue.writeBuffer(this.scratch.x, 0, x);
   }
 
-  async forward(inputIdsInput: number[]): Promise<ForwardCapture> {
+  async forward(inputIdsInput: number[], captureTokens = false): Promise<ForwardCapture> {
     const inputIds = inputIdsInput.slice(0, this.maxSequence);
     const originalLength = inputIds.length;
     this.writeEmbeddings(inputIds);
     const encoder = this.device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
+    let pass = encoder.beginComputePass();
     const seq = this.maxSequence;
     const dim = this.spec.hiddenSize;
     const inter = this.spec.intermediateSize;
+    const rowBytes = originalLength * inter * 4;
+    const tokenReadback = captureTokens
+      ? this.device.createBuffer({ size: rowBytes * this.spec.layerCount, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ })
+      : undefined;
 
     const matmul = (input: GPUBuffer, weight: GPUBuffer, output: GPUBuffer, bias: GPUBuffer, uniform: GPUBuffer, outDim: number) => {
       pass.setPipeline(this.pipelines.matmul);
@@ -581,6 +586,12 @@ export class WebGpuTransformerEngine {
       const mlp = () => {
         matmul(this.scratch.norm, layer.fcWeight, this.scratch.fc, layer.fcBias, this.uniforms.fcMatmul, inter);
         gelu(layerIndex);
+        if (tokenReadback) {
+          // Copies cannot happen inside a pass, and the next layer overwrites this buffer.
+          pass.end();
+          encoder.copyBufferToBuffer(this.scratch.act, 0, tokenReadback, layerIndex * rowBytes, rowBytes);
+          pass = encoder.beginComputePass();
+        }
         matmul(this.scratch.act, layer.downWeight, this.scratch.mlp, layer.downBias, this.uniforms.downMatmul, dim);
       };
 
@@ -606,8 +617,22 @@ export class WebGpuTransformerEngine {
     await this.activationReadback.mapAsync(GPUMapMode.READ);
     const copy = this.activationReadback.getMappedRange().slice(0);
     this.activationReadback.unmap();
+    let tokenActivations: Float32Array | undefined;
+    if (tokenReadback) {
+      await tokenReadback.mapAsync(GPUMapMode.READ);
+      const byLayer = new Float32Array(tokenReadback.getMappedRange());
+      tokenActivations = new Float32Array(byLayer.length);
+      for (let layer = 0; layer < this.spec.layerCount; layer++) {
+        for (let row = 0; row < originalLength; row++) {
+          const start = (layer * originalLength + row) * inter;
+          tokenActivations.set(byLayer.subarray(start, start + inter), (row * this.spec.layerCount + layer) * inter);
+        }
+      }
+      tokenReadback.destroy();
+    }
     return {
       activations: new Float32Array(copy),
+      tokenActivations,
       finalHidden: new Float32Array(dim),
       sequenceLength: originalLength,
     };

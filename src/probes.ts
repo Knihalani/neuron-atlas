@@ -1,22 +1,22 @@
 import type { FeatureSpec, Probe } from './types';
 
 export const FEATURES: FeatureSpec[] = [
-  { id: 'positive-sentiment', label: 'Positive sentiment', description: 'Approval, praise, success, warmth', hue: 140 },
-  { id: 'negative-sentiment', label: 'Negative sentiment', description: 'Complaint, failure, blame, aversion', hue: 8 },
-  { id: 'question', label: 'Question form', description: 'Interrogative syntax and answer expectation', hue: 205 },
-  { id: 'negation', label: 'Negation', description: 'Not, never, absence, contradiction', hue: 274 },
-  { id: 'number', label: 'Numeric magnitude', description: 'Digits, counting, quantities, arithmetic', hue: 42 },
-  { id: 'code', label: 'Code syntax', description: 'Programming tokens, operators, indentation', hue: 184 },
-  { id: 'person', label: 'People and names', description: 'Human names, roles, pronouns, social actors', hue: 320 },
-  { id: 'place', label: 'Places', description: 'Locations, geography, spatial landmarks', hue: 92 },
-  { id: 'time', label: 'Time sequence', description: 'Tense, ordering, duration, temporal reference', hue: 26 },
-  { id: 'causality', label: 'Causality', description: 'Because, therefore, causes and effects', hue: 232 },
-  { id: 'certainty', label: 'Certainty', description: 'Definite claims and strong commitment', hue: 158 },
-  { id: 'uncertainty', label: 'Uncertainty', description: 'Maybe, perhaps, hedges and doubt', hue: 254 },
-  { id: 'formality', label: 'Formal register', description: 'Institutional, precise, impersonal language', hue: 214 },
-  { id: 'narrative', label: 'Narrative action', description: 'Events, agents, motion, story continuation', hue: 350 },
-  { id: 'technical', label: 'Technical concept', description: 'Scientific and engineering vocabulary', hue: 120 },
-  { id: 'dialogue', label: 'Dialogue', description: 'Quoted speech and conversational turns', hue: 288 },
+  { id: 'positive-sentiment', label: 'Positive sentiment', description: 'Approval, praise, success, warmth' },
+  { id: 'negative-sentiment', label: 'Negative sentiment', description: 'Complaint, failure, blame, aversion' },
+  { id: 'question', label: 'Questions', description: 'Interrogative syntax and answer expectation' },
+  { id: 'negation', label: 'Negation', description: 'Not, never, absence, contradiction' },
+  { id: 'number', label: 'Numbers', description: 'Digits, counting, quantities, arithmetic' },
+  { id: 'code', label: 'Code', description: 'Programming tokens, operators, indentation' },
+  { id: 'person', label: 'People, names', description: 'Human names, roles, pronouns, social actors' },
+  { id: 'place', label: 'Places', description: 'Locations, geography, spatial landmarks' },
+  { id: 'time', label: 'Time', description: 'Tense, ordering, duration, temporal reference' },
+  { id: 'causality', label: 'Causality', description: 'Because, therefore, causes and effects' },
+  { id: 'certainty', label: 'Certainty', description: 'Definite claims and strong commitment' },
+  { id: 'uncertainty', label: 'Uncertainty', description: 'Maybe, perhaps, hedges and doubt' },
+  { id: 'formality', label: 'Formal tone', description: 'Institutional, precise, impersonal language' },
+  { id: 'narrative', label: 'Action', description: 'Events, agents, motion, story continuation' },
+  { id: 'technical', label: 'Technical terms', description: 'Scientific and engineering vocabulary' },
+  { id: 'dialogue', label: 'Dialogue', description: 'Quoted speech and conversational turns' },
 ];
 
 function p(id: string, feature: string, polarity: 1 | -1, group: string, prompt: string, target: string, hint: string): Probe {
@@ -75,8 +75,13 @@ export const PROBES: Probe[] = [
 
   p('cert-1', 'certainty', 1, 'cert-a', 'The experiment definitely proves that the catalyst causes the', 'reaction', 'strong claim'),
   p('cert-1n', 'certainty', -1, 'cert-a', 'The experiment possibly suggests that the catalyst affects the', 'reaction', 'hedged claim'),
+  p('cert-2', 'certainty', 1, 'cert-b', 'Without any doubt, the signature on the letter is always', 'genuine', 'strong claim'),
+  p('cert-2n', 'certainty', -1, 'cert-b', 'As far as anyone can tell, the signature on the letter is sometimes', 'genuine', 'hedged claim'),
   p('unc-1', 'uncertainty', 1, 'unc-a', 'Perhaps the missing signal means the sensor is broken, but nobody is', 'sure', 'explicit uncertainty'),
   p('unc-1n', 'uncertainty', -1, 'unc-a', 'Clearly the missing signal means the sensor is broken, and everyone is', 'sure', 'explicit certainty'),
+
+  p('unc-2', 'uncertainty', 1, 'unc-b', 'It might rain later, or maybe the clouds will just', 'pass', 'hedged forecast'),
+  p('unc-2n', 'uncertainty', -1, 'unc-b', 'It will rain later, and then the clouds will just', 'pass', 'plain forecast'),
 
   p('formal-1', 'formality', 1, 'form-a', 'Pursuant to section twelve, the committee hereby authorizes the', 'transfer', 'legal institutional register'),
   p('formal-1n', 'formality', -1, 'form-a', 'So yeah, the team basically said they would move the', 'stuff', 'casual register'),
@@ -98,7 +103,3 @@ export const PROBES: Probe[] = [
   p('dia-2', 'dialogue', 1, 'dia-b', '"Wait," the captain shouted, "the tide is turning now!"', '!', 'direct speech'),
   p('dia-2n', 'dialogue', -1, 'dia-b', 'The captain warned everyone that the tide was turning then.', '.', 'reported speech'),
 ];
-
-export function featureById(id: string): FeatureSpec {
-  return FEATURES.find((f) => f.id === id) ?? FEATURES[0];
-}
