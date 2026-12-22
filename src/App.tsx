@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
+import { Dock } from './components/Dock';
 import { Header } from './components/Header';
 import { Panel } from './components/Panel';
-import { SentenceBar } from './components/SentenceBar';
-import { Stage } from './components/Stage';
+import { Space } from './components/Space';
 import { fromDrop } from './files';
 import { followHistory, useAtlas } from './store';
 
@@ -27,11 +27,7 @@ export default function App() {
       }
       if (event.key !== 'Escape' || document.querySelector(':popover-open')) return;
       if (typing) return target.blur();
-      const { concept, cluster, layer, neuron, go, reading, clearReading } = useAtlas.getState();
-      if (neuron !== null) go({ neuron: null });
-      else if (layer !== null) go({ layer: null });
-      else if (concept !== null || cluster !== null) go({ concept: null, cluster: null });
-      else if (reading) clearReading();
+      useAtlas.getState().back();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -56,14 +52,12 @@ export default function App() {
         });
       }}
     >
+      {atlas && <Space atlas={atlas} key={atlas.model.name + atlas.backend} />}
       <Header atlas={atlas} />
       {atlas ? (
         <main>
-          <div className="work">
-            <SentenceBar atlas={atlas} />
-            <Stage atlas={atlas} />
-          </div>
           <Panel atlas={atlas} />
+          <Dock atlas={atlas} />
         </main>
       ) : !error && <p className="opening">Opening the atlas…</p>}
       {error && (

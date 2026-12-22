@@ -1,348 +1,456 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { palette, signed } from '../color';
-import { useDark, useNeuronValues, useSize, useStill } from '../hooks';
-import { similarNeurons } from '../ml/analyze';
-import { fit, type Pose, type Vec3 } from '../space/camera';
-import { DISC, partSlides, spaceLayout } from '../space/layout';
-import { SpaceRenderer, type Link, type Look } from '../space/renderer';
-import { neuronName, useAtlas } from '../store';
+import { FAMILIES, rgb } from '../colors';
+import { SHORT } from '../corpus';
+import { glow, useNarrow, useStill, useTrait, visible } from '../hooks';
+import { axes, frame, project, projectionMatrix, Spring, viewMatrix, FOCAL, type Insets, type Pose, type Vec3 } from '../space/camera';
+import { layOut } from '../space/layout';
+import { createRenderer, MAX_GROUPS, type Link } from '../space/renderer';
+import { neuronName, topTokens, useAtlas } from '../store';
 import type { Atlas } from '../types';
 
-const FLY = 1100;
+const FLY = 0.42;
+const FOLLOW = 0.07;
 
-const GROUND = { light: [0.953, 0.961, 0.973], dark: [0.071, 0.078, 0.106] } as const;
-const INK = { light: [0.102, 0.125, 0.2], dark: [0.914, 0.922, 0.949] } as const;
-
-const lookFor = (dark: boolean): Look => ({
-  palette: palette(dark),
-  dark,
-  ground: [...GROUND[dark ? 'dark' : 'light']],
-  ink: [...INK[dark ? 'dark' : 'light']],
-  glass: dark ? [0.5, 0.58, 0.8] : [0.99, 0.995, 1],
-  glassAlpha: dark ? 0.05 : 0.3,
-  rim: dark ? [0.46, 0.51, 0.65] : [0.62, 0.67, 0.76],
-  rimAlpha: dark ? 0.7 : 0.9,
-});
-
-function circle(x: number, y: number, z: number, radius: number): Vec3[] {
-  return Array.from({ length: 16 }, (_, i) => [x, y + radius * Math.sin(i * Math.PI / 8), z + radius * Math.cos(i * Math.PI / 8)]);
-}
-
+/** The model as a cloud of bead clusters. Owns the camera, the animation loop and all pointer input over the scene. */
 export function Space({ atlas }: { atlas: Atlas }) {
-  const { concept, neuron, cluster, layer, hover, reading, token, explanation, go, setHover } = useAtlas();
-  const dark = useDark();
-  const still = useStill();
-  const values = useNeuronValues(atlas);
-  const layout = useMemo(() => spaceLayout(atlas), [atlas]);
-  const slides = useMemo(() => partSlides(layout, layer), [layout, layer]);
-  const alike = useMemo(() => (neuron === null ? [] : similarNeurons(atlas, neuron)), [atlas, neuron]);
-
-  const [setBox, box] = useSize<HTMLDivElement>();
   const canvas = useRef<HTMLCanvasElement>(null);
-  const marks = useRef<HTMLDivElement>(null);
-  const space = useRef<SpaceRenderer | null>(null);
-  const [failure, setFailure] = useState<string | null>(null);
-  const [away, setAway] = useState(false);
+  const labels = useRef<HTMLDivElement>(null);
+  const tip = useRef<HTMLDivElement>(null);
+  const [broken, setBroken] = useState(false);
+  const still = useStill();
+  const narrow = useNarrow();
+  const trait = useAtlas((s) => s.trait);
+  const traitView = useTrait(atlas, trait);
+  const hovered = useAtlas((s) => s.hover.neuron);
+  const layout = useMemo(() => layOut(atlas), [atlas.group]);
+  const colors = useMemo(() => atlas.groups.map((group) => rgb(FAMILIES[group.family].hex)), [atlas.group]);
+  const wake = useRef(() => {});
+  const levels = useRef<{ values: Float32Array | null; shares: Float32Array | null }>({ values: null, shares: null });
 
-  const narrow = box.width < 620;
-  const margin = narrow ? { x: 14, y: 40 } : { x: 44, y: 46 };
-
-  const home = useMemo<Pose | null>(() => {
-    if (box.width < 50 || box.height < 50) return null;
-    const best = (points: Vec3[], yaws: number[], pitch: number) => yaws
-      .map((yaw) => fit(yaw, pitch, points, box.width, box.height, margin))
-      .sort((a, b) => a.distance - b.distance)[0];
-    if (layer !== null) return fit(-0.16, 0.07, circle(slides[layer], 0, 0, DISC), box.width, box.height, margin);
-    if (cluster !== null) {
-      const { y, z, radius } = layout.islands[cluster];
-      return best([...slides, slides[slides.length - 1] + layout.tall].flatMap((x) => circle(x, y, z, Math.max(1.6, radius * 1.6))), [-0.8, -0.95, -1.05], 0.3);
-    }
-    const ends = [slides[0], slides[slides.length - 1] + layout.tall];
-    return best(ends.flatMap((x) => circle(x, 0, 0, DISC)), narrow ? [-0.5, -0.65, -0.8] : [-0.72, -0.84, -0.96], 0.3);
-  }, [box, layout, slides, layer, cluster, narrow]);
-
-  // One renderer per model.
-  const opened = useRef(false);
+  // Per-neuron brightness, when there is something to say about single neurons.
+  const reading = useAtlas((s) => s.reading);
+  const token = useAtlas((s) => s.token);
   useEffect(() => {
-    opened.current = false;
-    try {
-      space.current = new SpaceRenderer(canvas.current!, layout);
-      setFailure(null);
-    } catch (error) {
-      setFailure(error instanceof Error ? error.message : String(error));
+    let values: Float32Array | null = null;
+    let shares: Float32Array | null = null;
+    if (reading?.responses && token !== null) {
+      values = reading.responses.slice(token * atlas.neuronCount, (token + 1) * atlas.neuronCount).map((z) => Math.max(0, Math.min(1, (z - 1) / 4)));
+    } else if (traitView && token === null) {
+      values = traitView.levels;
+      const most = Math.max(...traitView.groups.filter(({ group }) => group.family !== 'unclear').map((item) => item.share), 1e-6);
+      shares = new Float32Array(atlas.groups.length);
+      for (const { group, share } of traitView.groups) shares[group.id] = Math.max(0, share / most);
     }
-    return () => {
-      space.current?.dispose();
-      space.current = null;
-    };
-  }, [layout]);
-
-  useEffect(() => { space.current?.setLook(lookFor(dark), still); }, [dark, still, layout]);
-  useEffect(() => { if (box.width) space.current?.resize(box.width, box.height); }, [box, layout]);
-
-  const links = useMemo<Link[]>(() => {
-    if (neuron === null || explanation?.neuron !== neuron) return [];
-    return [
-      ...explanation.fedBy.map((item) => ({ from: item.neuron, to: neuron, weight: item.weight })),
-      ...explanation.feeds.map((item) => ({ from: neuron, to: item.neuron, weight: item.weight })),
-    ];
-  }, [neuron, explanation]);
-
-  const shownCluster = hover.cluster ?? cluster;
-  const weights = useMemo(() => {
-    const out = new Float32Array(atlas.neuronCount).fill(1);
-    const size = atlas.model.intermediateSize;
-    for (let n = 0; n < out.length; n++) {
-      if (layer !== null && Math.floor(n / size) !== layer) out[n] = 0;
-      else if (shownCluster !== null && atlas.cluster[n] !== shownCluster) out[n] = 0;
-      else if (hover.concept !== null && hover.concept !== concept && atlas.concept[n] !== hover.concept) out[n] = 0;
-      else if (neuron !== null) out[n] = 0.5;
-    }
-    if (neuron !== null) {
-      for (const n of [neuron, ...alike.map((item) => item.neuron), ...links.flatMap((link) => [link.from, link.to])]) out[n] = 1;
-    }
-    return out;
-  }, [atlas, layer, shownCluster, hover.concept, concept, neuron, alike, links]);
-
-  const last = useRef<Float32Array | null>(null);
-  useEffect(() => {
-    const scene = space.current;
-    if (!scene || !home) return;
-    if (!opened.current) {
-      // The rack fans open while the pillars rise from the first slide to the last.
-      opened.current = true;
-      const packed = layout.slides.map((x) => x * 0.12);
-      if (!still) scene.camera.flyTo({ ...home, yaw: home.yaw + 0.55, pitch: home.pitch + 0.12, distance: home.distance * 1.15 }, 0);
-      scene.camera.home = home;
-      scene.camera.flyTo(home, still ? 0 : 2200);
-      scene.moveSlides(slides, layer, packed);
-      scene.show(values, weights, 2000);
-    } else {
-      const changed = last.current !== values;
-      scene.show(values, weights, changed ? (reading ? 420 : 900) : 260);
-    }
-    last.current = values;
-  }, [values, weights, layout, still, home, slides, layer, reading]);
-
-  const framed = useRef(home);
-  useEffect(() => {
-    const scene = space.current;
-    if (!scene || !home || framed.current === home) return;
-    const first = !framed.current;
-    framed.current = home;
-    scene.camera.home = home;
-    if (first) return;
-    scene.moveSlides(slides, layer);
-    scene.camera.flyTo(home, still ? 0 : FLY);
-    setAway(false);
-  }, [home, slides, layer, still]);
-
-  useEffect(() => {
-    space.current?.setMarks(neuron, shownCluster === null ? [] : [{ cluster: shownCluster, strong: hover.cluster === null }]);
-  }, [neuron, shownCluster, hover.cluster, layout]);
-  useEffect(() => { space.current?.setLinks(links, palette(dark), slides); }, [links, dark, slides, layout]);
-
-  // A neuron chosen from a list may be out of view; one clicked in the scene never is.
-  useEffect(() => {
-    const scene = space.current;
-    if (!scene || neuron === null) return;
-    const at = scene.screen(scene.position(neuron));
-    if (at && at[0] > 40 && at[0] < box.width - 40 && at[1] > 40 && at[1] < box.height - 40) return;
-    scene.camera.flyTo({ ...scene.camera.pose, target: scene.position(neuron) }, still ? 0 : FLY);
-    scene.wake();
-    setAway(true);
-  }, [neuron]);
-
-  // Labels follow the scene without going through React.
-  const place = useRef(() => {});
-  place.current = () => {
-    const scene = space.current;
-    const root = marks.current;
-    if (!scene || !root) return;
-    const put = (node: HTMLElement, at: Vec3 | null, shift = '-50%, 0') => {
-      const visible = !!at && at[0] > -40 && at[0] < scene.width + 40 && at[1] > -20 && at[1] < scene.height + 20;
-      node.style.visibility = visible ? 'visible' : 'hidden';
-      if (visible) node.style.transform = `translate(${at[0].toFixed(1)}px, ${at[1].toFixed(1)}px) translate(${shift})`;
-    };
-    // The lowest point of each disc as seen from here, whatever the angle.
-    const points = [...scene.slides].map((x) => circle(x, 0, 0, DISC + 0.2)
-      .map((p) => scene.screen(p)).reduce((low, p) => (p && (!low || p[1] > low[1]) ? p : low), null));
-    const facing = Math.abs(Math.cos(scene.camera.pose.yaw)) > 0.93;
-    const names = root.querySelectorAll<HTMLElement>('[data-layer]');
-    const step = points[1] && points[0] ? Math.abs(points[1][0] - points[0][0]) : Infinity;
-    // Even steps, counted back from the last layer so the output is always named.
-    const every = Math.max(1, Math.ceil(24 / Math.max(step, 1)));
-    names.forEach((node, l) => {
-      const at = points[l];
-      const roomy = step > 62 || l === layer;
-      node.classList.toggle('short', !roomy);
-      const hide = !at || (layer !== null ? l !== layer : (points.length - 1 - l) % (facing ? points.length : every) !== 0);
-      put(node, hide ? null : at);
-    });
-    const taken: Array<[number, number, number]> = [];
-    root.querySelectorAll<HTMLElement>('[data-island]').forEach((node) => {
-      const k = Number(node.dataset.island);
-      const island = layout.islands[k];
-      const x = scene.slides[layer ?? scene.slides.length - 1];
-      const top = scene.screen([x, island.y + island.radius, island.z]);
-      const low = scene.screen([x, island.y - island.radius, island.z]);
-      // Largest groups come first in the list, so they win when two labels would touch.
-      const half = node.offsetWidth / 2 + 3;
-      const clear = top && low && low[1] - top[1] > 40 && taken.every(([x0, y0, h]) => Math.abs(top[1] - y0) > 19 || Math.abs(top[0] - x0) > half + h);
-      const wanted = k === shownCluster || (layer !== null && shownCluster === null && clear);
-      if (wanted && top) taken.push([top[0], top[1], half]);
-      put(node, wanted ? top : null, '-50%, -100%');
-    });
-    root.querySelectorAll<HTMLElement>('[data-neuron]').forEach((node) => {
-      put(node, scene.screen(scene.position(Number(node.dataset.neuron))), node.dataset.shift);
-    });
-  };
-  useEffect(() => {
-    if (space.current) space.current.onFrame = () => place.current();
-    place.current();
-  });
-
-  // ---- Pointer ----
-  const pointers = useRef(new Map<number, { x: number; y: number }>());
-  const dragged = useRef(false);
-  const local = (event: { clientX: number; clientY: number }) => {
-    const rect = canvas.current!.getBoundingClientRect();
-    return { x: event.clientX - rect.left, y: event.clientY - rect.top };
-  };
-  const onPointerMove = (event: React.PointerEvent) => {
-    const scene = space.current;
-    if (!scene) return;
-    const now = local(event);
-    const before = pointers.current.get(event.pointerId);
-    if (!before) {
-      if (event.pointerType !== 'touch') setHover({ neuron: scene.pick(now.x, now.y) });
-      return;
-    }
-    const dx = now.x - before.x;
-    const dy = now.y - before.y;
-    if (!dragged.current && Math.hypot(dx, dy) < 4) return;
-    if (!dragged.current) {
-      dragged.current = true;
-      setHover({ neuron: null });
-      setAway(true);
-    }
-    if (pointers.current.size === 2) {
-      const other = [...pointers.current].find(([id]) => id !== event.pointerId)![1];
-      const spread = (p: { x: number; y: number }) => Math.max(20, Math.hypot(p.x - other.x, p.y - other.y));
-      scene.camera.zoom(spread(before) / spread(now), (now.x + other.x - scene.width) / 2, (now.y + other.y - scene.height) / 2, scene.height);
-      scene.camera.pan(dx / 2, dy / 2, scene.height);
-    } else if (event.shiftKey || event.buttons & 6) scene.camera.pan(dx, dy, scene.height);
-    else scene.camera.orbit(dx, dy);
-    pointers.current.set(event.pointerId, now);
-    scene.wake();
-  };
-  const release = (event: React.PointerEvent) => {
-    if (!pointers.current.delete(event.pointerId) || pointers.current.size) return;
-    const scene = space.current;
-    if (!scene) return;
-    scene.camera.held = false;
-    if (still) scene.camera.stopSpin();
-    scene.wake();
-    if (dragged.current || event.type === 'pointercancel') return;
-    const at = local(event);
-    const found = scene.pick(at.x, at.y);
-    // On a phone there is no hover to aim with, so an empty tap should not throw the selection away.
-    if (found !== null || event.pointerType !== 'touch') go({ neuron: found });
-  };
+    levels.current = { values, shares };
+    wake.current();
+  }, [atlas.group, reading, token, traitView]);
 
   useEffect(() => {
     const node = canvas.current!;
-    // React listens passively, which cannot stop the page from scrolling.
-    const onWheel = (event: WheelEvent) => {
-      const scene = space.current;
-      if (!scene) return;
-      event.preventDefault();
-      const at = local(event);
-      const amount = event.deltaY * (event.deltaMode === 1 ? 24 : 1) * (event.ctrlKey ? 0.01 : 0.0014);
-      scene.camera.zoom(Math.exp(Math.max(-0.5, Math.min(0.5, amount))), at.x - scene.width / 2, at.y - scene.height / 2, scene.height);
-      scene.wake();
-      setAway(true);
+    let renderer: ReturnType<typeof createRenderer> = null;
+    try {
+      renderer = createRenderer(node, layout, atlas.group, colors);
+    } catch (error) {
+      console.error(error);
+    }
+    if (!renderer) {
+      setBroken(true);
+      return;
+    }
+    const groups = atlas.groups;
+    const dust = groups.length - 1;
+    const G = groups.length;
+    const center = (g: number): Vec3 => [layout.centers[g * 3], layout.centers[g * 3 + 1], layout.centers[g * 3 + 2]];
+
+    const state = () => useAtlas.getState();
+    const springs = () => Array.from({ length: G }, () => new Spring(0));
+    const open = springs();
+    const glows = springs();
+    const presence = springs();
+    const offs = springs();
+    const leveled = new Spring(0);
+    const push = Array.from({ length: G }, () => [new Spring(0), new Spring(0), new Spring(0)]);
+    const place = new Float32Array(MAX_GROUPS * 4);
+    const light = new Float32Array(MAX_GROUPS * 4);
+    const backdrop = [new Spring(0), new Spring(0), new Spring(0)];
+    const cam = { yaw: new Spring(0.5), pitch: new Spring(0.5), distance: new Spring(60), x: new Spring(0), y: new Spring(0), z: new Spring(0) };
+    let settle = FLY;
+    let touched = still;
+    let home = { distance: 20 };
+    let shown: Float32Array | null = null;
+    let queued = 0;
+    let last = 0;
+    let width = 0;
+    let height = 0;
+    let insets: Insets = { left: 0, right: 0, top: 0, bottom: 0 };
+    let view: Float32Array = new Float32Array(16);
+    let projection: Float32Array = new Float32Array(16);
+
+    const names = groups.map((group) => {
+      const label = document.createElement('button');
+      label.className = 'name';
+      label.tabIndex = -1;
+      label.textContent = SHORT[group.pattern] ?? group.label;
+      label.style.setProperty('--hue', FAMILIES[group.family].hex);
+      label.onclick = () => state().go({ group: group.id });
+      label.onpointerenter = () => state().setHover({ group: group.id });
+      label.onpointerleave = () => state().setHover({ group: null });
+      labels.current!.append(label);
+      return label;
+    });
+    const layers = Array.from({ length: atlas.model.layerCount }, (_, l) => {
+      const label = document.createElement('span');
+      label.className = 'layer';
+      label.textContent = l === 0 ? 'Layer 0, reads first' : l === atlas.model.layerCount - 1 ? `Layer ${l}, speaks last` : `Layer ${l}`;
+      labels.current!.append(label);
+      return label;
+    });
+
+    /** Where a neuron is once everything has come to rest. */
+    const spot = (n: number): Vec3 => {
+      const g = atlas.group[n];
+      const source = state().group === g ? layout.disc : layout.ball;
+      return [0, 1, 2].map((a) => layout.centers[g * 3 + a] + push[g][a].value + source[n * 3 + a]) as Vec3;
     };
-    node.addEventListener('wheel', onWheel, { passive: false });
-    return () => node.removeEventListener('wheel', onWheel);
-  }, []);
 
-  const reset = () => {
-    const scene = space.current;
-    if (!scene) return;
-    scene.camera.flyTo(scene.camera.home, still ? 0 : FLY);
-    scene.wake();
-    setAway(false);
-  };
+    const measure = () => {
+      const box = node.getBoundingClientRect();
+      width = box.width;
+      height = box.height;
+      const panel = document.querySelector('.panel')?.getBoundingClientRect();
+      const dock = document.querySelector('.dock')?.getBoundingClientRect();
+      insets = { left: 20, right: 20, top: 74, bottom: dock ? box.bottom - dock.top + 14 : 20 };
+      if (panel && panel.width < box.width * 0.7) insets.right = box.right - panel.left + 14;
+      else if (panel) insets.bottom = Math.max(insets.bottom, box.bottom - panel.top + 10);
+    };
 
-  /** Left and right change layer; up and down go to stronger and weaker neurons in the same group. */
-  const onKeyDown = (event: React.KeyboardEvent) => {
-    if (event.key === '0') return reset();
-    const step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[event.key];
-    if (!step) return;
-    event.preventDefault();
-    const size = atlas.model.intermediateSize;
-    const start = neuron ?? 0;
-    const group = neuron === null ? cluster ?? 0 : atlas.cluster[neuron];
-    const from = neuron === null ? layer ?? 0 : Math.floor(start / size);
-    const ranked = (l: number) => Array.from({ length: size }, (_, i) => l * size + i)
-      .filter((n) => atlas.cluster[n] === group)
-      .sort((a, b) => Math.abs(atlas.score[b]) - Math.abs(atlas.score[a]) || a - b);
-    const rank = neuron === null ? 0 : ranked(from).indexOf(neuron);
-    let to = neuron === null ? from : from + step[0];
-    let row = ranked(to);
-    while (!row.length && to >= 0 && to < atlas.model.layerCount) row = ranked(to += step[0] || 1);
-    if (to < 0 || to >= atlas.model.layerCount || !row.length) return;
-    go({ neuron: row[Math.max(0, Math.min(row.length - 1, rank + (neuron === null ? 0 : step[1])))], layer: layer === null ? null : to });
-  };
+    const aim = (pose: Pose, jump = false) => {
+      // The short way round.
+      const turn = Math.PI * 2;
+      const yaw = pose.yaw + Math.round((cam.yaw.value - pose.yaw) / turn) * turn;
+      const goals = [yaw, pose.pitch, pose.distance, ...pose.target];
+      Object.values(cam).forEach((spring, i) => { if (jump) spring.jump(goals[i]); else spring.goal = goals[i]; });
+      home = { distance: pose.distance };
+      settle = FLY;
+    };
 
-  const tip = hover.neuron;
+    /** Sends every other cluster to a row behind the open one, along the top of the view, where links can reach them. */
+    const shelve = (pose: Pose, group: number) => {
+      const { right, up, back } = axes(pose);
+      const depth = Math.max(pose.distance * 1.7, narrow ? 120 : 52);
+      const others = groups.filter(({ id }) => id !== group && id !== dust);
+      const free = [width - insets.left - insets.right, height - insets.top - insets.bottom];
+      others.forEach(({ id }, i) => {
+        const px = free[0] * ((i + 0.5) / others.length - 0.5);
+        const py = -free[1] / 2 + (narrow ? 4 : 18) + (i % 2) * (narrow ? 14 : 44);
+        const unit = (2 * depth) / (FOCAL * height);
+        [0, 1, 2].forEach((a) => {
+          push[id][a].goal = pose.target[a] + back[a] * (pose.distance - depth) + right[a] * px * unit - up[a] * py * unit - layout.centers[id * 3 + a];
+        });
+      });
+    };
+
+    const compose = (jump = false) => {
+      const { group } = state();
+      measure();
+      if (group === null) {
+        aim(frame(0, 0.1, groups.filter((item) => item.id !== dust).map(({ id }) => ({ at: center(id), radius: layout.radius[id] + 0.35 })), width, height, insets), jump);
+      } else {
+        const [x, y, z] = center(group);
+        const balls = Array.from(layout.layerX[group], (offset, l) => ({ at: [x + offset, y, z] as Vec3, radius: Math.max(0.3, layout.layerWide[group][l] * 0.9) }));
+        // The strip along the top is where the other clusters wait.
+        const pose = frame(narrow ? -0.75 : -0.62, 0.3, balls, width, height, { ...insets, top: insets.top + (narrow ? 34 : 104) });
+        aim(pose, jump);
+        shelve(pose, group);
+      }
+      groups.forEach(({ id }) => {
+        open[id].goal = id === group ? 1 : 0;
+        if (group === null || id === group || id === dust) push[id].forEach((spring) => { spring.goal = 0; });
+      });
+      if (jump) [...open, ...push.flat()].forEach((spring) => spring.jump(spring.goal));
+      wake.current();
+    };
+
+    const links = (): Link[] => {
+      const { neuron, explanation } = state();
+      if (neuron === null || explanation?.neuron !== neuron || open[atlas.group[neuron]].value < 0.9) return [];
+      const here = spot(neuron);
+      // Dust is scattered all round, so lines to it would lead out of sight. The panel lists those.
+      const reachable = (link: { neuron: number }) => atlas.group[link.neuron] !== dust || state().group === dust;
+      return [
+        ...explanation.fedBy.filter(reachable).map((link) => ({ from: spot(link.neuron), to: here, color: colors[atlas.group[link.neuron]], strength: Math.abs(link.weight) })),
+        ...explanation.feeds.filter(reachable).map((link) => ({ from: here, to: spot(link.neuron), color: colors[atlas.group[link.neuron]], strength: Math.abs(link.weight) })),
+      ];
+    };
+
+    const place2d = (at: Vec3) => project(view, projection, at, width, height);
+
+    const drawLabels = () => {
+      const { group, hover, reading: read, token: word } = state();
+      const taken: Array<[number, number, number, number]> = [];
+      const put = (label: HTMLElement, x: number, y: number, force: boolean) => {
+        const w = label.offsetWidth;
+        const h = label.offsetHeight;
+        const box: [number, number, number, number] = [x - w / 2 - 4, y - h, x + w / 2 + 4, y];
+        const inside = box[0] > 4 && box[2] < width - insets.right + 12 && box[1] > 62 && box[3] < height - insets.bottom + 16;
+        const clash = taken.some((other) => box[0] < other[2] && box[2] > other[0] && box[1] < other[3] && box[3] > other[1]);
+        const show = inside && (force || !clash);
+        label.classList.toggle('shown', show);
+        if (!show) return;
+        taken.push(box);
+        label.style.transform = `translate(${(x - w / 2).toFixed(1)}px, ${(y - h).toFixed(1)}px)`;
+      };
+      const rank = (id: number) => (hover.group === id ? 1e6 : 0) + (read && word !== null ? glow(read.levels[id][word]) * 1e5 : 0) + groups[id].size;
+      const order = groups.map((item) => item.id).sort((a, b) => rank(b) - rank(a));
+      for (const id of order) {
+        const label = names[id];
+        const lit = read && word !== null ? glow(read.levels[id][word]) : 0;
+        label.classList.toggle('lit', lit > 0.35 || hover.group === id);
+        label.classList.toggle('dimmed', read !== null && word !== null && lit <= 0.35 && hover.group !== id);
+        if (id === dust || (group !== null && hover.group !== id) || group === id) {
+          label.classList.remove('shown');
+          continue;
+        }
+        const [x, y, depth] = place2d(center(id).map((value, a) => value + push[id][a].value) as Vec3);
+        const radius = (layout.radius[id] * projection[5] * height) / 2 / depth;
+        // On its cluster, so there is no doubt whose name it is. The shelved ones are too small for that.
+        put(label, x, group === null ? y + label.offsetHeight / 2 : y + radius + 24, hover.group === id);
+      }
+      layers.forEach((label, l) => {
+        const spread = group === null ? 0 : open[group].value;
+        if (group === null || spread < 0.85 || !groups[group].layers[l]) return label.classList.remove('shown');
+        const [cx, cy, cz] = center(group);
+        const [x, y] = place2d([cx + layout.layerX[group][l], cy - layout.layerWide[group][l] - 0.15, cz]);
+        put(label, x, y + 24, false);
+      });
+      const n = hover.neuron;
+      const box = tip.current;
+      if (box) {
+        box.classList.toggle('shown', n !== null);
+        if (n !== null) {
+          const [x, y] = place2d(spot(n));
+          box.style.transform = `translate(${Math.min(x + 14, width - insets.right - 210).toFixed(1)}px, ${(y + 12).toFixed(1)}px)`;
+        }
+      }
+    };
+
+    const tick = (time: number) => {
+      queued = 0;
+      const dt = Math.min(0.05, last ? (time - last) / 1000 : 0.016);
+      last = time;
+      const now = state();
+      const word = now.token;
+      const { values, shares } = levels.current;
+      let moving = false;
+      const run = (spring: Spring, seconds: number) => {
+        if (still) spring.jump(spring.goal);
+        else moving = spring.step(dt, seconds) || moving;
+      };
+      if (values !== shown) {
+        if (values) renderer.setLevels(values);
+        shown = values;
+      }
+      leveled.goal = values ? 1 : 0;
+      run(leveled, 0.14);
+      groups.forEach(({ id }) => {
+        const lit = now.reading && word !== null ? glow(now.reading.levels[id][word]) : shares && now.group === null ? shares[id] * 0.35 : 0;
+        const hot = now.hover.group === id && now.group !== id ? 0.5 : 0;
+        const silent = now.off && now.group === id;
+        glows[id].goal = silent ? 0 : Math.max(lit, hot);
+        presence[id].goal = now.group !== null
+          ? (now.group === id ? 1 : Math.max(0.62, lit, hot))
+          : now.reading && word !== null ? Math.max(0.2, Math.min(1, 0.2 + lit), hot)
+            : shares ? Math.max(0.16, Math.min(1, 0.16 + shares[id]), hot) : 1;
+        if (id === dust && now.group !== id) presence[id].goal = now.group === null && !shares && word === null ? 0.42 : 0.2;
+        offs[id].goal = silent ? 1 : 0;
+        run(glows[id], 0.11);
+        run(presence[id], 0.2);
+        run(offs[id], 0.22);
+        run(open[id], 0.5);
+        push[id].forEach((spring) => run(spring, 0.5));
+        const at = center(id);
+        place.set([at[0] + push[id][0].value, at[1] + push[id][1].value, at[2] + push[id][2].value, open[id].value], id * 4);
+        light.set([glows[id].value, presence[id].value, offs[id].value, layout.radius[id]], id * 4);
+      });
+      const tint = now.group === null || now.off ? [0.25, 0.12, 0.3] : colors[now.group];
+      backdrop.forEach((spring, i) => { spring.goal = tint[i]; run(spring, 0.4); });
+      Object.values(cam).forEach((spring) => run(spring, settle));
+
+      const pose: Pose = { yaw: cam.yaw.value, pitch: cam.pitch.value, distance: cam.distance.value, target: [cam.x.value, cam.y.value, cam.z.value] };
+      // Until someone takes hold of it, the scene sways a little, which shows its depth.
+      if (!touched && now.group === null && !document.hidden) {
+        pose.yaw += 0.14 * Math.sin(time / 3400);
+        pose.pitch += 0.04 * Math.sin(time / 4700);
+        moving = true;
+      }
+      view = viewMatrix(pose);
+      projection = projectionMatrix(width, height, insets, pose.distance);
+      renderer.draw({
+        view, projection, distance: pose.distance, width, height, ratio: Math.min(2, devicePixelRatio),
+        middle: [insets.left + (width - insets.left - insets.right) / 2, insets.top + (height - insets.top - insets.bottom) / 2],
+        glow: backdrop.map((spring) => spring.value) as Vec3, place, light, leveled: leveled.value,
+        selected: now.neuron ?? -1, hovered: now.hover.neuron ?? -1, links: links(),
+      });
+      drawLabels();
+      if (moving) wake.current();
+      else last = 0;
+    };
+    wake.current = () => { queued ||= requestAnimationFrame(tick); };
+
+    /** What is under a point: a bead of the open group first, else a whole cluster. */
+    const hit = (x: number, y: number): { neuron: number | null; group: number | null } => {
+      const { group } = state();
+      const scale = (projection[5] * height) / 2;
+      if (group !== null && open[group].value > 0.8) {
+        let best = null;
+        let near = Infinity;
+        for (const n of layout.members[group]) {
+          const [px, py, depth] = place2d(spot(n));
+          const reach = Math.max(7, (layout.bead * scale) / depth);
+          const off = Math.hypot(px - x, py - y);
+          // Of the beads under the pointer, the front one.
+          if (off < reach && depth + off * 0.02 < near) [best, near] = [n, depth + off * 0.02];
+        }
+        if (best !== null) return { neuron: best, group: null };
+      }
+      let found = null;
+      let front = Infinity;
+      for (const { id } of groups) {
+        if (id === group || id === dust) continue;
+        const [px, py, depth] = place2d(center(id).map((value, a) => value + push[id][a].value) as Vec3);
+        if (depth < front && depth > 0.1 && Math.hypot(px - x, py - y) < Math.max(14, (layout.radius[id] * scale) / depth)) [found, front] = [id, depth];
+      }
+      return { neuron: null, group: found };
+    };
+
+    const fingers = new Map<number, [number, number]>();
+    let travelled = 0;
+    let swing = [0, 0, 0];
+    const local = (event: { clientX: number; clientY: number }): [number, number] => {
+      const box = node.getBoundingClientRect();
+      return [event.clientX - box.left, event.clientY - box.top];
+    };
+    const zoom = (factor: number) => {
+      cam.distance.goal = Math.max(home.distance * 0.18, Math.min(home.distance * 2.2, cam.distance.goal * factor));
+    };
+    const slide = (dx: number, dy: number) => {
+      const { right, up } = axes({ yaw: cam.yaw.value, pitch: cam.pitch.value });
+      const unit = (2 * cam.distance.value) / (projection[5] * height);
+      [cam.x, cam.y, cam.z].forEach((spring, a) => { spring.goal -= (right[a] * dx - up[a] * dy) * unit; });
+    };
+    const down = (event: PointerEvent) => {
+      node.setPointerCapture(event.pointerId);
+      if (!fingers.size) travelled = 0;
+      if (!touched) {
+        // Take over from the sway without a jump.
+        touched = true;
+      }
+      fingers.set(event.pointerId, [event.clientX, event.clientY]);
+      swing = [0, 0, event.timeStamp];
+    };
+    const move = (event: PointerEvent) => {
+      const before = fingers.get(event.pointerId);
+      if (!before) {
+        if (event.pointerType !== 'mouse') return;
+        const found = hit(...local(event));
+        state().setHover(found);
+        node.style.cursor = found.neuron !== null || found.group !== null ? 'pointer' : 'grab';
+        return;
+      }
+      const dx = event.clientX - before[0];
+      const dy = event.clientY - before[1];
+      travelled += Math.hypot(dx, dy);
+      if (travelled < 5) return;
+      settle = FOLLOW;
+      const spread = () => {
+        const [a, b] = [...fingers.values()];
+        return Math.hypot(a[0] - b[0], a[1] - b[1]);
+      };
+      if (fingers.size > 1) {
+        const old = spread();
+        fingers.set(event.pointerId, [event.clientX, event.clientY]);
+        zoom(old / Math.max(1, spread()));
+        slide(dx / 2, dy / 2);
+      } else {
+        fingers.set(event.pointerId, [event.clientX, event.clientY]);
+        if (event.shiftKey || event.buttons & 6) slide(dx, dy);
+        else {
+          const speed = 5.2 / Math.min(width, height);
+          cam.yaw.goal -= dx * speed;
+          cam.pitch.goal = Math.max(-1.45, Math.min(1.45, cam.pitch.goal + dy * speed));
+          const gap = Math.max(1, event.timeStamp - swing[2]);
+          swing = [(-dx * speed) / gap, (dy * speed) / gap, event.timeStamp];
+        }
+      }
+      node.style.cursor = 'grabbing';
+      wake.current();
+    };
+    const up = (event: PointerEvent) => {
+      if (!fingers.delete(event.pointerId) || fingers.size) return;
+      node.style.cursor = 'grab';
+      if (travelled < 5) {
+        const found = hit(...local(event));
+        const { go, back, group, trait: topic } = state();
+        if (found.neuron !== null) go({ neuron: found.neuron });
+        else if (found.group !== null) go({ group: found.group });
+        else if (group !== null || topic !== null) back();
+      } else if (event.timeStamp - swing[2] < 60 && !still) {
+        // Let go mid-swing and it coasts.
+        settle = 0.32;
+        cam.yaw.goal += swing[0] * 260;
+        cam.pitch.goal = Math.max(-1.45, Math.min(1.45, cam.pitch.goal + swing[1] * 200));
+      }
+      wake.current();
+    };
+    const lose = (event: PointerEvent) => { fingers.delete(event.pointerId); };
+    const leave = () => state().setHover({ neuron: null, group: null });
+    const wheel = (event: WheelEvent) => {
+      event.preventDefault();
+      touched = true;
+      settle = 0.12;
+      zoom(Math.exp(Math.max(-60, Math.min(60, event.deltaY * (event.deltaMode ? 18 : 1))) * (event.ctrlKey ? 0.012 : 0.0028)));
+      wake.current();
+    };
+    const recentre = () => compose();
+    const menu = (event: Event) => event.preventDefault();
+    const on: Array<[string, (event: never) => void]> = [['pointerdown', down], ['pointermove', move], ['pointerup', up], ['pointercancel', lose], ['pointerleave', leave], ['contextmenu', menu]];
+    on.forEach(([name, handler]) => node.addEventListener(name, handler as EventListener));
+    node.addEventListener('wheel', wheel, { passive: false });
+    window.addEventListener('atlas:recentre', recentre);
+    document.addEventListener('visibilitychange', wake.current);
+    const stop = useAtlas.subscribe((now, before) => {
+      if (now.group !== before.group) compose();
+      wake.current();
+    });
+    compose(true);
+    // Arrive from further out.
+    if (!still && state().group === null) cam.distance.jump(home.distance * 1.7), cam.distance.goal = home.distance;
+    const watcher = new ResizeObserver(() => compose(still));
+    watcher.observe(node);
+    const panel = document.querySelector('.panel');
+    if (panel && narrow) watcher.observe(panel);
+    const dock = document.querySelector('.dock');
+    if (dock) watcher.observe(dock);
+    return () => {
+      stop();
+      watcher.disconnect();
+      cancelAnimationFrame(queued);
+      wake.current = () => {};
+      on.forEach(([name, handler]) => node.removeEventListener(name, handler as EventListener));
+      node.removeEventListener('wheel', wheel);
+      window.removeEventListener('atlas:recentre', recentre);
+      labels.current?.replaceChildren();
+    };
+  }, [layout, colors, still]);
+
   return (
-    <div className="space" ref={setBox}>
-      {failure && <p className="map-failure">{failure} The flat map and the lists still work.</p>}
-      <canvas
-        ref={canvas}
-        tabIndex={0}
-        role="application"
-        aria-label="The model in 3D. Left and right arrows change layer, up and down move to stronger or weaker neurons in the group, 0 resets the view."
-        className={tip === null ? '' : 'over'}
-        onPointerDown={(event) => {
-          event.currentTarget.setPointerCapture(event.pointerId);
-          pointers.current.set(event.pointerId, local(event));
-          if (pointers.current.size === 1) dragged.current = false;
-          if (space.current) {
-            space.current.camera.held = true;
-            space.current.camera.stopSpin();
-          }
-        }}
-        onPointerMove={onPointerMove}
-        onPointerUp={release}
-        onPointerCancel={release}
-        onPointerLeave={() => setHover({ neuron: null })}
-        onContextMenu={(event) => event.preventDefault()}
-        onDoubleClick={() => { if (tip === null) reset(); else go({ neuron: tip, layer: Math.floor(tip / atlas.model.intermediateSize) }); }}
-        onKeyDown={onKeyDown}
-      />
-      <div className="space-marks" ref={marks}>
-        {Array.from({ length: atlas.model.layerCount }, (_, l) => (
-          <button key={l} data-layer={l} aria-pressed={layer === l} title={layer === l ? 'Back to all layers' : `Look at layer ${l}`} onClick={() => go({ layer: layer === l ? null : l })}>
-            <span>Layer </span>{l}
-          </button>
-        ))}
-        {atlas.clusters.map((item) => <span key={item.id} data-island={item.id} className={item.id === shownCluster ? 'island on' : 'island'}>{item.label}</span>)}
-        {neuron !== null && <span key={`c${neuron}`} data-neuron={neuron} data-shift="-50%, -190%" className="island on">{neuronName(atlas, neuron)}</span>}
-        {tip !== null && tip !== neuron && <span key="ring" data-neuron={tip} data-shift="-50%, -50%" className="space-ring" />}
-        {tip !== null && (
-          <div key="tip" data-neuron={tip} data-shift="14px, -110%" className="tip">
-            <b>{neuronName(atlas, tip)}</b>
-            {reading
-              ? <span>{signed(reading.responses[token * atlas.neuronCount + tip])}σ at “{reading.tokens[token].trim() || '↵'}”</span>
-              : <span>{atlas.consistent[tip] ? `Fires ${atlas.score[tip] > 0 ? 'more' : 'less'} with ${atlas.concepts[atlas.concept[tip]].label.toLowerCase()}` : `Mixed answers on ${atlas.concepts[atlas.concept[tip]].label.toLowerCase()}`}</span>}
-            <span>Group: {atlas.clusters[atlas.cluster[tip]].label.toLowerCase()}</span>
-          </div>
-        )}
+    <div className="space">
+      <canvas ref={canvas} role="img" aria-label="Clusters of neurons in 3D. The same groups and neurons are listed in the panel." />
+      <div className="labels" ref={labels} />
+      <div className="tip" ref={tip} aria-hidden="true">
+        {hovered !== null && <><b>{neuronName(atlas, hovered)}</b> fires on {topTokens(atlas, hovered).slice(0, 3).map((t) => `“${visible(atlas.tokens[t].text)}”`).join(', ') || 'nothing in the test text'}</>}
       </div>
-      {away && <button className="reset" onClick={reset}>Reset view</button>}
+      {broken && <p className="broken">The 3D view needs WebGL 2, which this browser has turned off. Everything is still listed in the panel.</p>}
     </div>
   );
 }

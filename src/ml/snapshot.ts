@@ -1,76 +1,105 @@
-import { PROBES } from '../probes';
-import type { Atlas, Explanation, ModelSpec } from '../types';
-import { buildAtlas } from './analyze';
+import { TEXTS } from '../corpus';
+import { FEATURES } from '../probes';
+import type { Atlas, Explanation, Group, Guess, ModelSpec } from '../types';
+import { TOPS } from './analyze';
 
 /**
- * A finished analysis small enough to ship with the app (about 1.7 MB for
- * distilgpt2). Responses are stored in 1/16 standard deviation steps, and
- * contributions in 1/127 of the largest one for their concept.
+ * A finished analysis small enough to ship with the app.
  *
- * Layout: u32 header length, JSON header padded to 4 bytes, then
- * norms / mean / sd as f32, then neurons × probes as i8, neurons × concepts
- * as i8, and each neuron's group as u8.
+ * Layout: u32 header length, JSON header padded to 4 bytes, then mean / sd /
+ * rest as f32, the strongest tokens as u16, then as bytes: group, match,
+ * output rank, neurons × concepts in 1/127 of the largest share, and
+ * groups × tokens of heat in 1/127 of the group's strongest.
  */
-const STEP = 16;
-
 interface Header {
   model: ModelSpec;
-  probeIds: string[];
-  /** Largest contribution per concept, which is what 127 stands for. */
+  texts: string[];
+  tokens: string[];
+  sentences: number[];
+  groups: Array<Omit<Group, 'heat' | 'id'>>;
+  guesses: Array<Array<[string, number]>>;
+  /** What 127 stands for, per concept and per group. */
   shares: number[];
+  heats: number[];
 }
 
+const largest = (length: number, at: (i: number) => number) => {
+  let most = 0;
+  for (let i = 0; i < length; i++) most = Math.max(most, Math.abs(at(i)));
+  return most || 1;
+};
+const round = (value: number) => Math.round(value * 1e4) / 1e4;
+const roundGuesses = (list: Guess[]) => list.map(({ word, p }) => ({ word, p: round(p) }));
+
 export function encodeSnapshot(atlas: Atlas): Uint8Array {
+  const n = atlas.neuronCount;
   const width = atlas.concepts.length;
-  const shares = atlas.concepts.map((_, c) => {
-    let most = 0;
-    for (let n = 0; n < atlas.neuronCount; n++) most = Math.max(most, Math.abs(atlas.contributions[n * width + c]));
-    return most || 1;
-  });
-  const header: Header = { model: atlas.model, probeIds: atlas.probes.map((probe) => probe.id), shares };
+  const header: Header = {
+    model: atlas.model,
+    texts: atlas.sentences,
+    tokens: atlas.tokens.map((token) => token.text),
+    sentences: atlas.tokens.map((token) => token.sentence),
+    groups: atlas.groups.map(({ id: _id, heat: _heat, effect, ...rest }) => ({
+      ...rest,
+      effect: effect && {
+        ...effect, shift: round(effect.shift), control: round(effect.control),
+        cases: effect.cases.map((item) => ({ at: item.at, before: roundGuesses(item.before), after: roundGuesses(item.after) })),
+      },
+    })),
+    guesses: (atlas.guesses ?? []).map((list) => list.map(({ word, p }) => [word, round(p)])),
+    shares: atlas.concepts.map((_, c) => largest(n, (i) => atlas.contributions[i * width + c])),
+    heats: atlas.groups.map((group) => largest(group.heat.length, (i) => group.heat[i])),
+  };
   let text = JSON.stringify(header);
   while (new TextEncoder().encode(text).length % 4) text += ' ';
   const head = new TextEncoder().encode(text);
-  const n = atlas.neuronCount;
-  const out = new Uint8Array(4 + head.length + n * 13 + atlas.responses.length + atlas.contributions.length);
+  const parts: Array<Float32Array | Uint16Array | Uint8Array | Int8Array> = [
+    atlas.baseline.mean, atlas.baseline.sd, atlas.baseline.rest, atlas.tops, atlas.group,
+    Uint8Array.from(atlas.match, (value) => Math.round(value * 255)),
+    Uint8Array.from(atlas.outputRank, (value) => Math.round(value * 255)),
+    Int8Array.from(atlas.contributions, (value, i) => Math.round((value / header.shares[i % width]) * 127)),
+    ...atlas.groups.map((group, g) => Int8Array.from(group.heat, (value) => Math.round((value / header.heats[g]) * 127))),
+  ];
+  const out = new Uint8Array(4 + head.length + parts.reduce((sum, part) => sum + part.byteLength, 0));
   new DataView(out.buffer).setUint32(0, head.length, true);
   out.set(head, 4);
   let offset = 4 + head.length;
-  for (const values of [atlas.norms, atlas.baseline.mean, atlas.baseline.sd]) {
-    out.set(new Uint8Array(values.buffer, values.byteOffset, values.byteLength), offset);
-    offset += values.byteLength;
+  for (const part of parts) {
+    out.set(new Uint8Array(part.buffer, part.byteOffset, part.byteLength), offset);
+    offset += part.byteLength;
   }
-  const packed = new Int8Array(out.buffer, offset);
-  atlas.responses.forEach((value, i) => { packed[i] = Math.max(-127, Math.min(127, Math.round(value * STEP))); });
-  offset += atlas.responses.length;
-  const shared = new Int8Array(out.buffer, offset);
-  atlas.contributions.forEach((value, i) => { shared[i] = Math.round((value / shares[i % width]) * 127); });
-  out.set(atlas.cluster, offset + atlas.contributions.length);
   return out;
 }
 
 export function decodeSnapshot(buffer: ArrayBuffer): Atlas {
   const headLength = new DataView(buffer).getUint32(0, true);
   const header = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 4, headLength))) as Header;
-  if (header.probeIds.join() !== PROBES.map((probe) => probe.id).join()) {
-    throw new Error('The bundled example was built from a different probe set. Run npm run build:example.');
+  if (header.texts.join('\n') !== TEXTS.join('\n')) {
+    throw new Error('The bundled example was built from different test text. Run npm run build:example.');
   }
   const n = header.model.layerCount * header.model.intermediateSize;
-  let offset = 4 + headLength;
-  const floats = () => {
-    const values = new Float32Array(buffer, offset, n);
-    offset += n * 4;
-    return values;
-  };
-  const norms = floats();
-  const mean = floats();
-  const sd = floats();
-  const responses = Float32Array.from(new Int8Array(buffer, offset, n * PROBES.length), (value) => value / STEP);
-  offset += responses.length;
   const width = header.shares.length;
-  const contributions = Float32Array.from(new Int8Array(buffer, offset, n * width), (value, i) => (value / 127) * header.shares[i % width]);
-  const cluster = new Uint8Array(buffer, offset + n * width, n).slice();
-  return buildAtlas({ model: header.model, responses, norms, contributions, cluster, baseline: { mean, sd }, backend: 'example' });
+  let offset = 4 + headLength;
+  const take = <T>(kind: { new (buffer: ArrayBuffer, offset: number, length: number): T; BYTES_PER_ELEMENT: number }, length: number): T => {
+    const view = new kind(buffer, offset, length);
+    offset += length * kind.BYTES_PER_ELEMENT;
+    return view;
+  };
+  const baseline = { mean: take(Float32Array, n), sd: take(Float32Array, n), rest: take(Float32Array, n) };
+  const tops = take(Uint16Array, n * TOPS);
+  const group = take(Uint8Array, n);
+  const match = Float32Array.from(take(Uint8Array, n), (value) => value / 255);
+  const outputRank = Float32Array.from(take(Uint8Array, n), (value) => value / 255);
+  const contributions = Float32Array.from(take(Int8Array, n * width), (value, i) => (value / 127) * header.shares[i % width]);
+  return {
+    model: header.model, neuronCount: n, sentences: header.texts,
+    tokens: header.tokens.map((text, i) => ({ text, sentence: header.sentences[i] })),
+    groups: header.groups.map((item, id) => ({
+      ...item, id, heat: Float32Array.from(take(Int8Array, header.tokens.length), (value) => (value / 127) * header.heats[id]),
+    })),
+    guesses: header.guesses.map((list) => list.map(([word, p]) => ({ word, p }))),
+    group, match, tops, concepts: FEATURES, contributions, outputRank, baseline, backend: 'example', warnings: [],
+  };
 }
 
 /**

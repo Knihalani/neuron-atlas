@@ -1,127 +1,113 @@
+import type { Family } from '../corpus';
 import type { Atlas } from '../types';
 
-export const DISC = 5;
-/** Shared by the shader's pillar heights and by picking. */
-export const TALL = 6;
-
-export interface SpaceLayout {
-  /** Each neuron's place on its slide. The same group is in the same place on every slide. */
-  y: Float32Array;
-  z: Float32Array;
-  layer: Uint16Array;
-  /** Radius of one pillar. */
-  radius: number;
-  /** Tallest a pillar can grow, set so it never reaches the next slide. */
-  tall: number;
-  /** Resting position of each slide along the model's axis. */
-  slides: Float32Array;
-  islands: Array<{ y: number; z: number; radius: number }>;
+/**
+ * Where every bead sits. Closed, a group is a ball, with early layers at its
+ * core. Open, the same beads form one disc per layer, first layer on the left.
+ */
+export interface Layout {
+  /** Radius of one bead. */
+  bead: number;
+  /** groups × 3. */
+  centers: Float32Array;
+  radius: Float32Array;
+  /** neurons × 3, relative to the group's centre. */
+  ball: Float32Array;
+  disc: Float32Array;
+  /** Per group: half its length when open, its widest disc, and where each layer's disc stands. */
+  half: Float32Array;
+  wide: Float32Array;
+  layerX: Float32Array[];
+  layerWide: Float32Array[];
+  members: Uint32Array[];
 }
 
-export const pillarHeight = (value: number, tall: number) => tall * (0.03 + 0.97 * Math.min(1, Math.abs(value) / TALL) ** 0.9);
+const BEAD = 0.1;
+const TURN = Math.PI * (3 - Math.sqrt(5));
 
-/** Two directions that spread the groups' profiles out most, so groups with alike effects start as neighbours. */
-function spread(profiles: Float32Array[]): Array<[number, number]> {
-  const width = profiles[0].length;
-  const rows = profiles.map((row) => {
-    const length = Math.hypot(...row) || 1;
-    return row.map((value) => value / length);
+/** Where each kind of trigger gathers, Similar kinds sit side by side. */
+const HOME: Record<Exclude<Family, 'unclear'>, [number, number, number]> = {
+  symbols: [-5.2, 1.7, 0], numbers: [-4.4, -2.2, 0.6], grammar: [0, 1.5, -0.4], words: [0.6, -2.3, 0.4], names: [5, -1.7, 0], mood: [5, 1.9, 0.3],
+};
+
+export function layOut(atlas: Atlas): Layout {
+  const { groups, neuronCount, model } = atlas;
+  const size = model.intermediateSize;
+  const members = groups.map((group) => new Uint32Array(group.size));
+  const filled = new Uint32Array(groups.length);
+  for (let n = 0; n < neuronCount; n++) members[atlas.group[n]][filled[atlas.group[n]]++] = n;
+
+  const radius = Float32Array.from(groups, (group) => BEAD * 1.32 * Math.cbrt(group.size) + BEAD);
+  const centers = new Float32Array(groups.length * 3);
+  const clear = groups.filter((group) => group.family !== 'unclear');
+  clear.forEach(({ id, family }, i) => {
+    const home = HOME[family as keyof typeof HOME];
+    const angle = i * TURN;
+    const out = 0.4 + 0.09 * i;
+    centers.set([home[0] + out * Math.cos(angle), home[1] + out * Math.sin(angle), home[2] + 1.1 * Math.sin(angle * 3)], id * 3);
   });
-  const axes: Float32Array[] = [];
-  for (let a = 0; a < 2; a++) {
-    let axis = Float32Array.from({ length: width }, (_, i) => Math.sin(i * 7.3 + a * 2 + 1));
-    for (let round = 0; round < 60; round++) {
-      const next = new Float32Array(width);
-      for (const row of rows) {
-        const dot = row.reduce((sum, value, i) => sum + value * axis[i], 0);
-        for (let i = 0; i < width; i++) next[i] += dot * row[i];
-      }
-      for (const other of axes) {
-        const dot = next.reduce((sum, value, i) => sum + value * other[i], 0);
-        for (let i = 0; i < width; i++) next[i] -= dot * other[i];
-      }
-      const length = Math.hypot(...next) || 1;
-      axis = next.map((value) => value / length);
+  // Pull each group home and push overlapping ones apart until they settle, with room for a name above each.
+  for (let round = 0; round < 400; round++) {
+    for (const { id, family } of clear) {
+      const home = HOME[family as keyof typeof HOME];
+      for (let a = 0; a < 3; a++) centers[id * 3 + a] += (home[a] - centers[id * 3 + a]) * 0.02 * Math.max(0, 1 - round / 250);
     }
-    axes.push(axis);
-  }
-  return rows.map((row) => axes.map((axis) => row.reduce((sum, value, i) => sum + value * axis[i], 0)) as [number, number]);
-}
-
-export function spaceLayout(atlas: Atlas): SpaceLayout {
-  const { layerCount, intermediateSize } = atlas.model;
-  const cells = atlas.clusters.map(() => Array.from({ length: layerCount }, () => [] as number[]));
-  for (let n = 0; n < atlas.neuronCount; n++) cells[atlas.cluster[n]][Math.floor(n / intermediateSize)].push(n);
-
-  // Sizes are in units of one pillar's spacing until everything is scaled onto the disc.
-  const a = 1 / Math.sqrt(Math.PI);
-  const radii = cells.map((layers) => a * Math.sqrt(Math.max(...layers.map((cell) => cell.length))) + 1.4);
-  const reach = Math.sqrt(radii.reduce((sum, r) => sum + r * r, 0));
-  const places = spread(atlas.clusters.map((item) => item.profile)).map(([y, z], i) => ({
-    y: (y + Math.sin(i * 12.9) * 0.02) * reach * 1.2, z: (z + Math.cos(i * 7.7) * 0.02) * reach * 1.2,
-  }));
-  for (let round = 0; round < 900; round++) {
-    // Pull inwards, then push overlapping islands apart. The pull fades so the last rounds only separate.
-    const pull = 0.03 * Math.max(0, 1 - round / 700);
-    for (const place of places) {
-      place.y *= 1 - pull;
-      place.z *= 1 - pull;
-    }
-    for (let i = 0; i < places.length; i++) {
-      for (let j = i + 1; j < places.length; j++) {
-        const dy = places[j].y - places[i].y;
-        const dz = places[j].z - places[i].z;
-        const apart = Math.hypot(dy, dz) || 1e-3;
-        const push = (radii[i] + radii[j] - apart) / 2;
+    for (const { id: i } of clear) {
+      for (const { id: j } of clear) {
+        if (j <= i) continue;
+        // Only across and up: from the front, nothing may hide behind something else.
+        const d = [0, 1].map((a) => centers[j * 3 + a] - centers[i * 3 + a]);
+        const far = Math.hypot(d[0], d[1]) || 1e-3;
+        const push = (radius[i] + radius[j] + 0.12 - far) / far / 2;
         if (push <= 0) continue;
-        places[i].y -= (dy / apart) * push; places[i].z -= (dz / apart) * push;
-        places[j].y += (dy / apart) * push; places[j].z += (dz / apart) * push;
+        for (let a = 0; a < 2; a++) {
+          centers[i * 3 + a] -= d[a] * push;
+          centers[j * 3 + a] += d[a] * push;
+        }
       }
     }
   }
-  const middle = { y: 0, z: 0 };
-  let outer = 0;
-  for (let round = 0; round < 200; round++) {
-    // Walk the centre towards whichever island sticks out furthest: the smallest circle around them all.
-    let far = 0;
-    outer = 0;
-    places.forEach((place, i) => {
-      const distance = Math.hypot(place.y - middle.y, place.z - middle.z) + radii[i];
-      if (distance > outer) { outer = distance; far = i; }
+
+  let reach = 1;
+  for (const { id } of clear) reach = Math.max(reach, Math.hypot(centers[id * 3], centers[id * 3 + 1], centers[id * 3 + 2]) + radius[id]);
+
+  const ball = new Float32Array(neuronCount * 3);
+  const disc = new Float32Array(neuronCount * 3);
+  const half = new Float32Array(groups.length);
+  const wide = new Float32Array(groups.length);
+  const layerX: Float32Array[] = [];
+  const layerWide: Float32Array[] = [];
+  groups.forEach((group, g) => {
+    const mine = members[g];
+    mine.forEach((n, i) => {
+      // Even spread over directions, and over volume from the core outwards.
+      const y = 1 - 2 * ((i * 0.7548776662 + 0.5) % 1);
+      const around = 2 * Math.PI * ((i * 0.569840291) % 1);
+      const ring = Math.sqrt(Math.max(0, 1 - y * y));
+      const share = (i + 0.5) / mine.length;
+      // Unexplained neurons drift around everything else as dust.
+      const out = group.family === 'unclear' ? reach * (1.15 + 0.75 * ((i * 0.3819660113) % 1)) : (radius[g] - BEAD) * Math.cbrt(share);
+      ball.set([out * ring * Math.cos(around), out * y, out * ring * Math.sin(around)], n * 3);
     });
-    middle.y += (places[far].y - middle.y) / (round + 2);
-    middle.z += (places[far].z - middle.z) / (round + 2);
-  }
-  outer = Math.max(...places.map((place, i) => Math.hypot(place.y - middle.y, place.z - middle.z) + radii[i]));
-  const scale = (DISC * 0.965) / outer;
-  const islands = places.map((place, i) => ({ y: (place.y - middle.y) * scale, z: (place.z - middle.z) * scale, radius: radii[i] * scale }));
-
-  const y = new Float32Array(atlas.neuronCount);
-  const z = new Float32Array(atlas.neuronCount);
-  const layer = new Uint16Array(atlas.neuronCount);
-  cells.forEach((layers, k) => layers.forEach((cell, l) => {
-    // Strongest in the middle, spiralling out, so every group reads as a hill.
-    cell.sort((m, n) => Math.abs(atlas.score[n]) - Math.abs(atlas.score[m]) || m - n);
-    cell.forEach((n, i) => {
-      const r = a * Math.sqrt(i + 0.3) * scale;
-      const angle = i * 2.399963;
-      y[n] = islands[k].y + r * Math.sin(angle);
-      z[n] = islands[k].z + r * Math.cos(angle);
-      layer[n] = l;
-    });
-  }));
-
-  const gap = Math.max(1.15, Math.min(4.2, 25 / Math.max(1, layerCount - 1)));
-  return {
-    y, z, layer, islands,
-    radius: scale * 0.43,
-    tall: Math.min(gap * 0.62, 1.7),
-    slides: Float32Array.from({ length: layerCount }, (_, l) => (l - (layerCount - 1) / 2) * gap),
-  };
-}
-
-/** Moves the other slides out of the way of the one being read. */
-export function partSlides(layout: SpaceLayout, open: number | null): Float32Array {
-  if (open === null) return layout.slides;
-  return layout.slides.map((x, l) => x + Math.sign(l - open) * 5);
+    const step = BEAD * 1.22;
+    const widths = Float32Array.from(group.layers, (count) => (count ? step * Math.sqrt(count) + BEAD : 0));
+    wide[g] = Math.max(...widths);
+    const gap = Math.max(BEAD * 7, wide[g] * 1.15);
+    const xs = Float32Array.from(group.layers, (_, l) => (l - (model.layerCount - 1) / 2) * gap);
+    half[g] = ((model.layerCount - 1) / 2) * gap + BEAD;
+    layerX.push(xs);
+    layerWide.push(widths);
+    for (let l = 0, at = 0; l < model.layerCount; l++) {
+      const here = mine.slice(at, at + group.layers[l]);
+      at += group.layers[l];
+      // The neurons that follow the trigger most closely stand in the middle.
+      here.sort((a, b) => atlas.match[b] - atlas.match[a] || atlas.outputRank[b] - atlas.outputRank[a]);
+      here.forEach((n, i) => {
+        const out = step * Math.sqrt(i + 0.5);
+        disc.set([xs[l], out * Math.sin(i * TURN), out * Math.cos(i * TURN)], n * 3);
+      });
+    }
+  });
+  if (size * model.layerCount !== neuronCount) throw new Error('The atlas is incomplete');
+  return { bead: BEAD, centers, radius, ball, disc, half, wide, layerX, layerWide, members };
 }

@@ -1,464 +1,294 @@
-import { useEffect, useMemo, useRef } from 'react';
-import { signed } from '../color';
-import { useConceptReadings, useTokenResponses } from '../hooks';
-import { similarNeurons } from '../ml/analyze';
-import { neuronName, useAtlas } from '../store';
-import type { Atlas } from '../types';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { FAMILIES } from '../colors';
+import { PATTERNS, type Family } from '../corpus';
+import { distinct, glow, heatLevel, isPiece, useTrait, visible } from '../hooks';
+import { hottest } from '../ml/analyze';
+import { neuronName, topTokens, useAtlas } from '../store';
+import type { Atlas, Effect, Group, Guess } from '../types';
 
-const number = (value: number) => value.toLocaleString('en-US');
-const tone = (value: number) => (value >= 0 ? 'more' : 'less');
+const count = (value: number) => value.toLocaleString('en-US');
+const percent = (value: number) => `${(value * 100).toFixed(value > 0 && value < 0.0095 ? 1 : 0)}%`;
+const hue = (family: Family) => ({ '--hue': FAMILIES[family].hex }) as React.CSSProperties;
 
 export function Panel({ atlas }: { atlas: Atlas }) {
-  const concept = useAtlas((s) => s.concept);
-  const neuron = useAtlas((s) => s.neuron);
-  const reading = useAtlas((s) => s.reading);
-  const scroller = useRef<HTMLElement>(null);
-  const cluster = useAtlas((s) => s.cluster);
-  const layer = useAtlas((s) => s.layer);
-  const live = !!reading;
-  useEffect(() => { scroller.current?.scrollTo(0, 0); }, [concept, cluster, layer, neuron, live]);
-
+  const { group, neuron, trait } = useAtlas((s) => s.atlas && s) ?? {};
+  const box = useRef<HTMLElement>(null);
+  useEffect(() => { box.current?.scrollTo(0, 0); }, [group, neuron, trait]);
   return (
-    <aside className="panel" ref={scroller} aria-label="Details">
-      {neuron !== null ? <NeuronView atlas={atlas} neuron={neuron} />
-        : concept !== null ? <ConceptView atlas={atlas} concept={concept} />
-          : cluster !== null ? <GroupView atlas={atlas} cluster={cluster} />
-            : reading ? <ReadingView atlas={atlas} />
-              : layer !== null ? <LayerView atlas={atlas} layer={layer} />
-                : <Overview atlas={atlas} />}
+    <aside className="panel" ref={box} aria-label="Details">
+      {neuron != null ? <NeuronView atlas={atlas} neuron={neuron} key={neuron} />
+        : group != null ? <GroupView atlas={atlas} group={atlas.groups[group]} key={group} />
+          : trait != null ? <TraitView atlas={atlas} trait={trait} />
+            : <Index atlas={atlas} />}
     </aside>
   );
 }
 
-function NeuronRow({ atlas, neuron, value, named }: { atlas: Atlas; neuron: number; value: string; named?: boolean }) {
+function Back({ children }: { children: React.ReactNode }) {
+  const back = useAtlas((s) => s.back);
+  return <button className="back" onClick={back}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5" /></svg>{children}</button>;
+}
+
+function GroupRow({ group, children, bar }: { group: Group; children: React.ReactNode; bar?: number }) {
   const go = useAtlas((s) => s.go);
   const setHover = useAtlas((s) => s.setHover);
-  const lit = useAtlas((s) => s.hover.neuron === neuron);
+  const hovered = useAtlas((s) => s.hover.group === group.id);
   return (
     <li>
       <button
-        className={lit ? 'row lit' : 'row'}
-        onClick={() => go({ neuron })}
-        onPointerMove={() => setHover({ neuron })}
-        onPointerLeave={() => setHover({ neuron: null })}
+        className={hovered ? 'row hot' : 'row'} style={hue(group.family)}
+        onClick={() => go({ group: group.id })}
+        onPointerEnter={() => setHover({ group: group.id })} onPointerLeave={() => setHover({ group: null })}
+        onFocus={() => setHover({ group: group.id })} onBlur={() => setHover({ group: null })}
       >
-        <span>{named ? neuronName(atlas, neuron) : atlas.concepts[atlas.concept[neuron]].label}</span>
-        <span className="row-id">{named ? '' : neuronName(atlas, neuron)}</span>
-        <b className={value.includes('−') ? 'less' : value.includes('+') ? 'more' : ''}>{value}</b>
+        <i />{group.label}<span>{children}</span>
+        {bar !== undefined && <em style={{ width: `${Math.max(0, bar) * 100}%` }} />}
       </button>
     </li>
   );
 }
 
-const percent = (share: number) => `${share < 0 ? '−' : '+'}${Math.abs(share * 100).toFixed(1)}%`;
-
-/** Indexes of the `limit` neurons with the largest `value`, among those `among` allows. */
-function strongest(count: number, value: (n: number) => number, limit: number, among: (n: number) => boolean = () => true): number[] {
-  const found: Array<[number, number]> = [];
-  for (let n = 0; n < count; n++) {
-    if (!among(n)) continue;
-    const v = value(n);
-    if (found.length === limit && v <= found[limit - 1][1]) continue;
-    found.push([n, v]);
-    found.sort((a, b) => b[1] - a[1]);
-    if (found.length > limit) found.pop();
-  }
-  return found.map(([n]) => n);
-}
-
-function GroupRows({ atlas, groups }: { atlas: Atlas; groups: Array<{ id: number; size: number }> }) {
+function Index({ atlas }: { atlas: Atlas }) {
   const go = useAtlas((s) => s.go);
-  const setHover = useAtlas((s) => s.setHover);
-  return (
-    <ul className="rows">
-      {groups.map((group) => (
-        <li key={group.id}>
-          <button className="row group-row" onClick={() => go({ cluster: group.id, neuron: null })} onPointerMove={() => setHover({ cluster: group.id })} onPointerLeave={() => setHover({ cluster: null })}>
-            <span>{atlas.clusters[group.id].label}</span><b>{number(group.size)}</b>
-          </button>
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-function Overview({ atlas }: { atlas: Atlas }) {
-  const flat = useAtlas((s) => s.view === 'flat');
-  const example = atlas.pairs.find((pair) => atlas.concepts[pair.concept].id === 'negation') ?? atlas.pairs[0];
+  const [tab, setTab] = useState<'triggers' | 'traits'>('triggers');
+  const unclear = atlas.groups[atlas.groups.length - 1];
+  const families = (Object.keys(FAMILIES) as Family[]).filter((family) => family !== 'unclear')
+    .map((family) => ({ family, groups: atlas.groups.filter((group) => group.family === family) })).filter((item) => item.groups.length);
   return (
     <>
-      <h1>What every neuron in {atlas.model.name.split('/').pop()} does</h1>
-      <p>
-        {flat
-          ? 'Each square is a neuron. Its row is the concept that changes it most, and its column is its layer.'
-          : `Each disc is one of the model’s ${atlas.model.layerCount} layers, and each pillar is a neuron. Neurons that react to the same things stand together, in the same place on every disc.`}
-      </p>
-      <h2>Groups of neurons</h2>
-      <GroupRows atlas={atlas} groups={atlas.clusters} />
-      <h2>How this is measured</h2>
-      <p>The model reads pairs of sentences that differ in one concept, such as negation:</p>
-      <PairText atlas={atlas} pair={example} />
-      <p>
-        A neuron that fires more on the first is <b className="more">pink</b>, and one that fires less
-        is <b className="less">blue</b>. {flat ? 'Stronger colour' : 'A taller pillar'} means a bigger gap.
-      </p>
-      <details>
-        <summary>How far to trust this</summary>
-        <p>
-          Scores are in standard deviations (σ) of each neuron’s own response across {atlas.probes.length} test
-          sentences. Each concept is tested with only two pairs, and with this many neurons some will match by
-          luck. Read a label as a lead to check with your own sentences, not as a fact about the neuron.
-        </p>
-      </details>
-    </>
-  );
-}
-
-function GroupView({ atlas, cluster }: { atlas: Atlas; cluster: number }) {
-  const go = useAtlas((s) => s.go);
-  const group = atlas.clusters[cluster];
-  const profile = useMemo(() => atlas.concepts
-    .map((item, c) => ({ concept: c, label: item.label, value: group.profile[c] }))
-    .sort((a, b) => Math.abs(b.value) - Math.abs(a.value)), [atlas, group]);
-  const top = useMemo(() => strongest(atlas.neuronCount, (n) => Math.abs(atlas.score[n]), 8, (n) => atlas.cluster[n] === cluster && atlas.consistent[n] === 1), [atlas, cluster]);
-  const perLayer = useMemo(() => {
-    const counts = new Array<number>(atlas.model.layerCount).fill(0);
-    atlas.cluster.forEach((k, n) => { if (k === cluster) counts[Math.floor(n / atlas.model.intermediateSize)]++; });
-    return counts;
-  }, [atlas, cluster]);
-  const most = Math.max(...perLayer);
-
-  return (
-    <>
-      <h1>{group.label}</h1>
-      <p>
-        {group.silent
-          ? `None of the test sentences changed these ${number(group.size)} neurons at all. They may be unused, or wait for something the tests don’t contain.`
-          : `${number(group.size)} neurons react to the ${atlas.concepts.length} concepts in this same pattern.`}
-      </p>
-      <h2>Where they are</h2>
-      <div className="layers">
-        {perLayer.map((count, l) => (
-          <button key={l} title={`Layer ${l}: ${number(count)}`} aria-label={`Layer ${l}, ${number(count)} neurons`} onClick={() => go({ layer: l })}>
-            <i style={{ height: `${(count / most) * 100}%` }} />
-            {(perLayer.length < 16 || l % 5 === 0) && <span>{l}</span>}
-          </button>
-        ))}
+      <h1>What {count(atlas.neuronCount)} neurons react to</h1>
+      <p className="lead">Each bead is a neuron. Beads that fire on the same thing form a cluster. Open one to see what it does.</p>
+      <div className="tabs" role="tablist">
+        <button role="tab" aria-selected={tab === 'triggers'} onClick={() => setTab('triggers')}>What sets them off</button>
+        <button role="tab" aria-selected={tab === 'traits'} onClick={() => setTab('traits')}>What they produce</button>
       </div>
-      {!group.silent && <>
-        <h2>Average reaction</h2>
-        <Bars rows={profile} onPick={(c) => go({ concept: c, neuron: null })} />
-        {top.length > 0 && <>
-          <h2>Strongest members</h2>
-          <ul className="rows">{top.map((n) => <NeuronRow key={n} atlas={atlas} neuron={n} value={signed(atlas.score[n])} />)}</ul>
-        </>}
-      </>}
+      {tab === 'triggers' ? (
+        <>
+          {families.map(({ family, groups }) => (
+            <section key={family}>
+              <h2>{FAMILIES[family].name}</h2>
+              <ul>{groups.map((group) => <GroupRow key={group.id} group={group}>{count(group.size)}</GroupRow>)}</ul>
+            </section>
+          ))}
+          <section>
+            <h2>Everything else</h2>
+            <ul><GroupRow group={unclear}>{count(unclear.size)}</GroupRow></ul>
+          </section>
+        </>
+      ) : (
+        <section>
+          <p className="lead">Pick a trait to light up the neurons that push the model towards it.</p>
+          <ul>{atlas.concepts.map((concept, c) => (
+            <li key={concept.id}><button className="row plain" onClick={() => go({ trait: c })}>{concept.label}</button></li>
+          ))}</ul>
+        </section>
+      )}
     </>
   );
 }
 
-function LayerView({ atlas, layer }: { atlas: Atlas; layer: number }) {
-  const size = atlas.model.intermediateSize;
-  const groups = useMemo(() => {
-    const counts = new Uint32Array(atlas.clusters.length);
-    for (let n = layer * size; n < (layer + 1) * size; n++) counts[atlas.cluster[n]]++;
-    return [...counts].map((count, id) => ({ id, size: count })).filter((item) => item.size).sort((a, b) => b.size - a.size);
-  }, [atlas, layer, size]);
-  const top = useMemo(() => strongest(atlas.neuronCount, (n) => Math.abs(atlas.score[n]), 8, (n) => Math.floor(n / size) === layer && atlas.consistent[n] === 1), [atlas, layer, size]);
-  const last = atlas.model.layerCount - 1;
+/** A test sentence with each word lit by how strongly it sets something off. */
+function Lit({ atlas, sentence, level, only }: { atlas: Atlas; sentence: number; level?: (token: number) => number; only?: number }) {
+  const tokens = atlas.tokens.map((token, t) => ({ ...token, t })).filter((token) => token.sentence === sentence);
   return (
-    <>
-      <h1>Layer {layer}</h1>
-      <p>
-        {number(size)} neurons. {layer === 0 ? 'The first layer: it works most directly on the words themselves.'
-          : layer === last ? 'The last layer: what it writes goes straight into choosing the next word.'
-            : `It reads what layers 0 to ${layer - 1} wrote, and writes for the ${last - layer === 1 ? 'one layer' : `${last - layer} layers`} after it.`}
-      </p>
-      <h2>Clearest neurons</h2>
-      <ul className="rows">{top.map((n) => <NeuronRow key={n} atlas={atlas} neuron={n} value={signed(atlas.score[n])} />)}</ul>
-      <h2>Groups here</h2>
-      <GroupRows atlas={atlas} groups={groups} />
-    </>
+    <p className="lit">
+      {tokens.map(({ text, t }, i) => {
+        const strength = only !== undefined ? Number(t === only) : i ? glow(level!(t)) : 0;
+        const [, space, word] = /^(\s*)([^]*)$/.exec(text)!;
+        return <span key={t}>{space}{strength > 0.08 ? <mark style={{ '--heat': strength } as React.CSSProperties}>{word}</mark> : word}</span>;
+      })}
+    </p>
   );
 }
 
-function ConceptView({ atlas, concept }: { atlas: Atlas; concept: number }) {
-  const spec = atlas.concepts[concept];
-  const { total, agreed, more, less } = useMemo(() => {
-    const members: number[] = [];
-    let all = 0;
-    for (let n = 0; n < atlas.neuronCount; n++) {
-      if (atlas.concept[n] !== concept) continue;
-      all++;
-      if (atlas.consistent[n]) members.push(n);
-    }
-    members.sort((a, b) => atlas.score[b] - atlas.score[a]);
-    return {
-      total: all,
-      agreed: members.length,
-      more: members.filter((n) => atlas.score[n] > 0).slice(0, 6),
-      less: members.filter((n) => atlas.score[n] < 0).slice(-6).reverse(),
-    };
-  }, [atlas, concept]);
+function GroupView({ atlas, group }: { atlas: Atlas; group: Group }) {
+  const go = useAtlas((s) => s.go);
+  const readExample = useAtlas((s) => s.readExample);
+  const examples = useMemo(() => hottest(atlas, group.heat, 3).map((t) => atlas.tokens[t].sentence), [atlas.group, group.id]);
+  const strongest = useMemo(() => {
+    const mine: number[] = [];
+    atlas.group.forEach((g, n) => { if (g === group.id) mine.push(n); });
+    return mine.sort((a, b) => atlas.match[b] - atlas.match[a]).slice(0, 6);
+  }, [atlas.group, group.id]);
+  const share = `${count(group.size)} neurons, ${percent(group.size / atlas.neuronCount)} of the model`;
 
-  const width = atlas.concepts.length;
-  const { drivers, share } = useMemo(() => {
-    const at = (n: number) => atlas.contributions[n * width + concept];
-    let sum = 0;
-    for (let n = 0; n < atlas.neuronCount; n++) sum += at(n);
-    return { drivers: strongest(atlas.neuronCount, (n) => Math.abs(at(n)), 8), share: sum };
-  }, [atlas, concept, width]);
-
+  if (group.family === 'unclear') {
+    return (
+      <div style={hue(group.family)}>
+        <Back>All groups</Back>
+        <h1>{group.label}</h1>
+        <p className="lead">{share}</p>
+        <p>These neurons did not clearly follow any of the {PATTERNS.length} triggers this app tests for. They still do something. Many react to a mix of things, or to something not on the list.</p>
+        <p>Click any bead to see the exact words that set that neuron off.</p>
+      </div>
+    );
+  }
   return (
-    <>
-      <h1>{spec.label}</h1>
-      <p className="lead">{spec.description}</p>
-      <h2>Neurons that produce it</h2>
-      <p>
-        How much of the difference this concept makes to the model’s final state each neuron supplies. All neurons
-        together supply {Math.round(share * 100)}%; the rest comes from attention and the words themselves.
-      </p>
-      <ul className="rows">
-        {drivers.map((n) => <NeuronRow key={n} atlas={atlas} neuron={n} named value={percent(atlas.contributions[n * width + concept])} />)}
-      </ul>
-      <h2>Neurons that react to it</h2>
-      <p>
-        {number(total)} neurons react to this more than to any other concept. {number(agreed)} of them clearly
-        moved the same way on both sentence pairs. The rest gave mixed answers.
-      </p>
-      {more.length > 0 && <>
-        <h3 className="more">Fire more</h3>
-        <ul className="rows">{more.map((n) => <NeuronRow key={n} atlas={atlas} neuron={n} named value={signed(atlas.score[n])} />)}</ul>
-      </>}
-      {less.length > 0 && <>
-        <h3 className="less">Fire less</h3>
-        <ul className="rows">{less.map((n) => <NeuronRow key={n} atlas={atlas} neuron={n} named value={signed(atlas.score[n])} />)}</ul>
-      </>}
-      <h2>Sentences used to test it</h2>
-      {atlas.pairs.filter((pair) => pair.concept === concept).map((pair) => <PairText key={pair.withConcept} atlas={atlas} pair={pair} />)}
-    </>
+    <div style={hue(group.family)}>
+      <Back>All groups</Back>
+      <h1>{group.label}</h1>
+      <p className="lead">{share}</p>
+      <h2>What sets them off</h2>
+      {examples.map((sentence) => (
+        <button className="example" key={sentence} onClick={() => readExample(sentence)} title="Play this sentence">
+          <Lit atlas={atlas} sentence={sentence} level={(t) => heatLevel(atlas, group.id, t)} />
+        </button>
+      ))}
+      <h2>What they do</h2>
+      {group.effect ? <Experiment atlas={atlas} effect={group.effect} size={group.size} /> : <EffectPending />}
+      <h2>Closest followers</h2>
+      <ul className="neurons">{strongest.map((n) => (
+        <li key={n}><button onClick={() => go({ neuron: n })}><b>{neuronName(atlas, n)}</b>{topTokens(atlas, n).slice(0, 3).map((t) => visible(atlas.tokens[t].text)).join(', ')}</button></li>
+      ))}</ul>
+    </div>
   );
+}
+
+function EffectPending() {
+  const engine = useAtlas((s) => s.engine);
+  return <p className="wait">{engine === 'ready' ? 'Switching these neurons off to see what changes…' : 'Load this model again to run the experiment.'}</p>;
+}
+
+/** Guesses before and after, on one scale. Words in either list appear in both. */
+function pairUp(before: Guess[], after: Guess[]) {
+  const rows = new Map<string, { word: string; before: number; after: number }>();
+  // “ml” with and without a space before it are two guesses to the model, but one word to a reader.
+  ([['before', before], ['after', after]] as const).forEach(([side, list]) => list.forEach(({ word, p }) => {
+    const row = rows.get(visible(word)) ?? { word: visible(word), before: 0, after: 0 };
+    row[side] += p;
+    rows.set(row.word, row);
+  }));
+  return [...rows.values()].sort((a, b) => Math.max(b.before, b.after) - Math.max(a.before, a.after)).slice(0, 6).sort((a, b) => b.before - a.before || b.after - a.after);
+}
+
+function Experiment({ atlas, effect, size }: { atlas: Atlas; effect: Effect; size: number }) {
+  const off = useAtlas((s) => s.off);
+  const setOff = useAtlas((s) => s.setOff);
+  const [at, setAt] = useState(0);
+  const example = effect.cases[at % Math.max(1, effect.cases.length)];
+  if (!example) return <p>These neurons never fired in the test text, so there was nothing to switch off.</p>;
+  const them = size === 1 ? 'it' : 'them';
+  const first = atlas.tokens.findIndex((token) => token.sentence === atlas.tokens[example.at].sentence);
+  const said = atlas.tokens.slice(first, example.at + 1).map((token) => token.text).join('');
+  const rows = pairUp(example.before, example.after);
+  const most = Math.max(...rows.flatMap((row) => [row.before, row.after]));
+  const [was, now] = [example.before[0], example.after[0]];
+  const chance = rows.find((row) => row.word === visible(was.word));
+  const strong = effect.shift > effect.control * 2;
+  return (
+    <div className={off ? 'experiment off' : 'experiment'}>
+      <p className="said">{said.length > 90 ? `…${said.slice(-86)}` : said}{isPiece((off ? now : was).word) ? '' : ' '}<span className="gap">{visible(off ? now.word : was.word)}</span></p>
+      <div className="switch">
+        <span id="switch-label">{size === 1 ? 'This neuron is' : 'These neurons are'}</span>
+        <button role="switch" aria-checked={!off} aria-labelledby="switch-label" onClick={() => setOff(!off)}><b>On</b><b>Off</b></button>
+      </div>
+      <table>
+        <caption className="sr-only">Chance of each next word with the neurons on and off</caption>
+        <thead className="sr-only"><tr><th>Next word</th><th>On</th><th>Off</th></tr></thead>
+        <tbody>{rows.map((row) => (
+          <tr key={row.word}>
+            <th scope="row">{row.word}</th>
+            <td><i className="was" style={{ width: `${(row.before / most) * 100}%` }} /><i className="is" style={{ width: `${((off ? row.after : row.before) / most) * 100}%` }} /></td>
+            <td>{off ? (row.after ? percent(row.after) : 'under 1%') : (row.before ? percent(row.before) : 'under 1%')}</td>
+          </tr>
+        ))}</tbody>
+      </table>
+      <p>
+        {visible(was.word) === visible(now.word)
+          ? <>Without {them}, “{visible(was.word)}” is still the best guess, at {percent(chance?.after ?? now.p)} instead of {percent(chance?.before ?? was.p)}.</>
+          : <>Without {them}, the best guess changes from <b>“{visible(was.word)}”</b> to <b>“{visible(now.word)}”</b>.</>}
+        {effect.cases.length > 1 && <> <button className="link" onClick={() => setAt((at + 1) % effect.cases.length)}>Try another sentence</button></>}
+      </p>
+      {effect.helps.length > 0 && <Words title={size === 1 ? 'Makes these likelier' : 'They make these likelier'} words={effect.helps} />}
+      {effect.holds.length > 0 && <Words title="And hold these back" words={effect.holds} />}
+      <p className="fine">
+        Where {size === 1 ? 'it fires' : 'they fire'} hardest, switching {them} off changes {percent(effect.shift)} of the guess on average. {size === 1 ? 'A random neuron' : `${count(size)} random neurons`} in the same layer{size === 1 ? '' : 's'} change{size === 1 ? 's' : ''} {percent(effect.control)}.
+        {!strong && ' That is too close to call it a real effect.'}
+      </p>
+    </div>
+  );
+}
+
+function Words({ title, words }: { title: string; words: string[] }) {
+  return <div className="words"><span>{title}</span>{distinct(words).map((word, i) => <b key={i}>{visible(word)}</b>)}</div>;
 }
 
 function NeuronView({ atlas, neuron }: { atlas: Atlas; neuron: number }) {
-  const go = useAtlas((s) => s.go);
-  const responses = useTokenResponses(atlas);
-  const reading = useAtlas((s) => s.reading);
-  const token = useAtlas((s) => s.token);
-  const concept = atlas.concept[neuron];
-  const spec = atlas.concepts[concept];
-  const score = atlas.score[neuron];
-  const label = spec.label.toLowerCase();
-  const pairs = atlas.pairs.filter((pair) => pair.concept === concept);
-  const width = atlas.probes.length;
-  // One scale for all of this neuron's pairs, so their gaps can be compared.
-  const reach = Math.max(3, ...pairs.flatMap((pair) => [pair.withConcept, pair.without]).map((p) => Math.abs(atlas.responses[neuron * width + p])));
+  const explanation = useAtlas((s) => (s.explanation?.neuron === neuron ? s.explanation : null));
+  const tested = useAtlas((s) => (s.neuronEffect?.neuron === neuron ? s.neuronEffect : null));
+  const test = useAtlas((s) => s.testNeuron);
+  const engine = useAtlas((s) => s.engine);
+  const job = useAtlas((s) => s.job);
+  const group = atlas.groups[atlas.group[neuron]];
+  const tops = topTokens(atlas, neuron);
   const layer = Math.floor(neuron / atlas.model.intermediateSize);
-
-  const profile = useMemo(() => atlas.concepts
-    .map((item, c) => ({ concept: c, label: item.label, value: atlas.scores[neuron * atlas.concepts.length + c] }))
-    .sort((a, b) => Math.abs(b.value) - Math.abs(a.value)), [atlas, neuron]);
-  const ranked = useMemo(() => atlas.probes
-    .map((probe, p) => ({ prompt: probe.prompt, value: atlas.responses[neuron * width + p] }))
-    .sort((a, b) => b.value - a.value), [atlas, neuron, width]);
-  const alike = useMemo(() => similarNeurons(atlas, neuron), [atlas, neuron]);
-  const known = useAtlas((s) => (s.explanation?.neuron === neuron ? s.explanation : null));
-  const running = useAtlas((s) => s.engine === 'ready' || atlas.backend === 'example');
-  const produces = useMemo(() => atlas.concepts
-    .map((item, c) => ({ concept: c, label: item.label.toLowerCase(), share: atlas.contributions[neuron * atlas.concepts.length + c] }))
-    .filter((item) => Math.abs(item.share) >= 0.005)
-    .sort((a, b) => Math.abs(b.share) - Math.abs(a.share))
-    .slice(0, 3), [atlas, neuron]);
-  const group = atlas.clusters[atlas.cluster[neuron]];
-
   return (
-    <>
-      <div className="panel-top">
-        <span>Layer {layer}, neuron {neuron % atlas.model.intermediateSize}</span>
-        <button className="icon" aria-label="Close neuron" onClick={() => go({ neuron: null })}>
-          <svg viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8" /></svg>
-        </button>
-      </div>
-      <h1>
-        {group.silent ? 'Never fired in the tests'
-          : atlas.consistent[neuron]
-            ? <>Fires <em className={tone(score)}>{score > 0 ? 'more' : 'less'}</em> with {label}</>
-            : <>Mixed answers on {label}</>}
-      </h1>
-      {!group.silent && <p>
-        {atlas.consistent[neuron]
-          ? `Both sentence pairs moved it the same way, by ${Math.abs(score).toFixed(1)}σ on average.`
-          : `One sentence pair moved it and the other didn’t back that up, so ${label} may not be what it tracks.`}
-      </p>}
-      <p>
-        Group: <button className="link" onClick={() => go({ cluster: atlas.cluster[neuron], neuron: null })}>{group.label.toLowerCase()}</button>
+    <div style={hue(group.family)}>
+      <Back>{group.label}</Back>
+      <h1>Neuron {neuronName(atlas, neuron)}</h1>
+      <p className="lead">
+        {group.family === 'unclear' ? `Layer ${layer}. No clear trigger, so judge it by the words below.`
+          : `Layer ${layer}. Follows its group’s trigger ${atlas.match[neuron] > 0.45 ? 'closely' : atlas.match[neuron] > 0.28 ? 'fairly well' : 'loosely'} (correlation ${atlas.match[neuron].toFixed(2)}).`}
       </p>
-      {responses && reading && (
-        <p className="live">
-          <b className={tone(responses[neuron])}>{signed(responses[neuron])}σ</b> at “{reading.tokens[token].trim() || '↵'}” in your sentence
-        </p>
-      )}
-
-      <h2>What it does to the output</h2>
-      {known ? (
-        <dl className="says">
-          <dt className="more">Makes likelier</dt><dd>{known.promotes.map((word, i) => <q key={i}>{word.trim() || word}</q>)}</dd>
-          <dt className="less">Makes less likely</dt><dd>{known.suppresses.map((word, i) => <q key={i}>{word.trim() || word}</q>)}</dd>
-        </dl>
-      ) : <p>{running ? 'Working it out…' : 'Run a sentence to load the model and see this.'}</p>}
-      <p>
-        {produces.length > 0
-          ? <>Its share of the model’s sense of {produces.map((item, i) => <span key={item.concept}>{i > 0 && ', '}{item.label} <b className={tone(item.share)}>{percent(item.share)}</b></span>)}.</>
-          : 'It supplies less than 0.5% of any concept tested.'}
-        {' '}It writes more strongly than {Math.round(atlas.outputRank[neuron] * 100)}% of neurons.
-      </p>
-
-      <h2>Why it has this label</h2>
-      {pairs.map((pair) => (
-        <PairText key={pair.withConcept} atlas={atlas} pair={pair} reach={reach}
-          values={[atlas.responses[neuron * width + pair.withConcept], atlas.responses[neuron * width + pair.without]]} />
-      ))}
-
-      <h2>Response to every concept</h2>
-      <Bars rows={profile} onPick={(c) => go({ concept: c, neuron: null })} />
-
-      <h2>Sentences that fire it most</h2>
-      <Quotes items={ranked.slice(0, 4)} />
-      <h2>And least</h2>
-      <Quotes items={ranked.slice(-3).reverse()} />
-
-      {known && known.fedBy.length > 0 && <>
-        <h2>Listens to</h2>
-        <p>Earlier neurons that write what this one looks for. Negative ones quiet it.</p>
-        <LinkRows atlas={atlas} links={known.fedBy} />
-      </>}
-      {known && known.feeds.length > 0 && <>
-        <h2>Speaks to</h2>
-        <p>Later neurons that look for what this one writes.</p>
-        <LinkRows atlas={atlas} links={known.feeds} />
-      </>}
-
-      <h2>Neurons that behave like it</h2>
-      <p>How closely their reactions to all the concepts match.</p>
-      <ul className="rows">
-        {alike.map((item) => <NeuronRow key={item.neuron} atlas={atlas} neuron={item.neuron} value={`${Math.round(item.similarity * 100)}%`} />)}
-      </ul>
-    </>
+      <h2>The words that set it off most</h2>
+      {tops.length ? tops.map((t) => <Lit key={t} atlas={atlas} sentence={atlas.tokens[t].sentence} only={t} />) : <p>It never fired in the test text.</p>}
+      <h2>What it says when it fires</h2>
+      {explanation ? (
+        <>
+          {explanation.promotes.length > 0 && <Words title="Next word is likelier to be" words={explanation.promotes.map((word) => ` ${word.trim()}`)} />}
+          {explanation.suppresses.length > 0 && <Words title="And less likely to be" words={explanation.suppresses.map((word) => ` ${word.trim()}`)} />}
+          <p className="fine">Read from its weights alone.{layer < atlas.model.layerCount / 2 ? ' This early in the model, later layers often change the message, so treat it as a hint.' : ''}</p>
+        </>
+      ) : <p className="wait">{engine === 'off' && atlas.backend !== 'example' ? 'Load this model again to see this.' : 'Working it out…'}</p>}
+      <h2>Switch it off</h2>
+      {tested?.effect ? <Experiment atlas={atlas} effect={tested.effect} size={1} />
+        : tested ? <p className="wait">{job ? `${job.detail}…` : 'Running the model without it…'}</p>
+          : <button className="action" onClick={() => test(neuron)}>{engine === 'ready' ? 'Run the experiment' : `Download ${atlas.model.name} and run it`}</button>}
+      {explanation && explanation.fedBy.length > 0 && <Wires atlas={atlas} title="Listens to" links={explanation.fedBy} />}
+      {explanation && explanation.feeds.length > 0 && <Wires atlas={atlas} title="Speaks to" links={explanation.feeds} />}
+    </div>
   );
 }
 
-function LinkRows({ atlas, links }: { atlas: Atlas; links: Array<{ neuron: number; weight: number }> }) {
-  return <ul className="rows">{links.map((link) => <NeuronRow key={link.neuron} atlas={atlas} neuron={link.neuron} value={signed(link.weight, 2)} />)}</ul>;
-}
-
-function ReadingView({ atlas }: { atlas: Atlas }) {
-  const reading = useAtlas((s) => s.reading)!;
-  const token = useAtlas((s) => s.token);
+function Wires({ atlas, title, links }: { atlas: Atlas; title: string; links: Array<{ neuron: number; weight: number }> }) {
   const go = useAtlas((s) => s.go);
-  const responses = useTokenResponses(atlas)!;
-  const readings = useConceptReadings(atlas)!;
-  const rows = useMemo(() => atlas.concepts
-    .map((item, c) => ({ concept: c, label: item.label, value: readings[token][c] }))
-    .sort((a, b) => b.value - a.value), [atlas, readings, token]);
-  const top = useMemo(() => {
-    const order: number[] = [];
-    for (let n = 0; n < atlas.neuronCount; n++) if (atlas.consistent[n]) order.push(n);
-    return order.sort((a, b) => responses[b] - responses[a]).slice(0, 10);
-  }, [atlas, responses]);
-  const word = reading.tokens[token].trim() || '↵';
-  const lead = rows[0];
-
   return (
     <>
-      <h1>{lead.value > 0.75
-        ? <>Strongest at “{word}”: {lead.label.toLowerCase()}</>
-        : <>Nothing stands out at “{word}”</>}</h1>
-      <p>
-        The model has read as far as “{word}”. Each bar shows how far that concept’s neurons have moved in their
-        usual direction, compared with the test sentences.
-      </p>
-      {token === 0 && <p className="live">Models treat the first word of any text unusually, so expect odd readings here.</p>}
-      <h2>Concepts</h2>
-      <Bars rows={rows} onPick={(c) => go({ concept: c, neuron: null })} />
-      <h2>Neurons furthest above their usual</h2>
-      <p>“&gt;+20” means a neuron that hardly moved for the test sentences woke up for yours.</p>
-      <ul className="rows">
-        {top.map((n) => <NeuronRow key={n} atlas={atlas} neuron={n} value={signed(responses[n])} />)}
-      </ul>
+      <h2>{title}</h2>
+      <ul className="neurons">{links.map(({ neuron, weight }) => {
+        const group = atlas.groups[atlas.group[neuron]];
+        return (
+          <li key={neuron} style={hue(group.family)}><button onClick={() => go({ neuron })}>
+            <b>{neuronName(atlas, neuron)}</b><i />{group.label}<span>{weight < 0 ? 'quiets' : 'excites'}</span>
+          </button></li>
+        );
+      })}</ul>
     </>
   );
 }
 
-function Bars({ rows, onPick }: { rows: Array<{ concept: number; label: string; value: number }>; onPick: (concept: number) => void }) {
-  const reach = Math.max(2, ...rows.map((row) => Math.abs(row.value)));
-  const setHover = useAtlas((s) => s.setHover);
+function TraitView({ atlas, trait }: { atlas: Atlas; trait: number }) {
+  const go = useAtlas((s) => s.go);
+  const view = useTrait(atlas, trait)!;
+  const concept = atlas.concepts[trait];
+  const helping = view.groups.filter(({ group, share }) => share > 0.002 && group.family !== 'unclear');
+  const rest = view.groups.find(({ group }) => group.family === 'unclear')!;
+  const total = view.groups.reduce((sum, item) => sum + item.share, 0);
   return (
-    <ul className="bars">
-      {rows.map((row) => (
-        <li key={row.concept}>
-          <button onClick={() => onPick(row.concept)} onPointerMove={() => setHover({ concept: row.concept })} onPointerLeave={() => setHover({ concept: null })}>
-            <span>{row.label}</span>
-            <i><u className={tone(row.value)} style={{ width: `${Math.abs(row.value) / reach * 50}%` }} /></i>
-            <b>{signed(row.value)}</b>
-          </button>
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-function Quotes({ items }: { items: Array<{ prompt: string; value: number }> }) {
-  return (
-    <ul className="quotes">
-      {items.map((item) => <li key={item.prompt}><q>{item.prompt}</q><b className={tone(item.value)}>{signed(item.value)}</b></li>)}
-    </ul>
-  );
-}
-
-/** Marks the words of `text` that are not shared, in order, with `other`. */
-export function differingWords(text: string, other: string): Array<{ word: string; differs: boolean }> {
-  const a = text.split(/(\s+)/);
-  const b = other.split(/(\s+)/);
-  const length = Array.from({ length: a.length + 1 }, () => new Uint16Array(b.length + 1));
-  for (let i = a.length - 1; i >= 0; i--) {
-    for (let j = b.length - 1; j >= 0; j--) {
-      length[i][j] = a[i] === b[j] ? length[i + 1][j + 1] + 1 : Math.max(length[i + 1][j], length[i][j + 1]);
-    }
-  }
-  const out: Array<{ word: string; differs: boolean }> = [];
-  let j = 0;
-  for (let i = 0; i < a.length; i++) {
-    while (j < b.length && a[i] !== b[j] && length[i][j + 1] >= length[i + 1][j]) j++;
-    const shared = j < b.length && a[i] === b[j];
-    if (shared) j++;
-    out.push({ word: a[i], differs: !shared && a[i].trim() !== '' });
-  }
-  return out;
-}
-
-function PairText({ atlas, pair, values, reach = 4 }: { atlas: Atlas; pair: Atlas['pairs'][number]; values?: [number, number]; reach?: number }) {
-  const texts = [atlas.probes[pair.withConcept].prompt, atlas.probes[pair.without].prompt];
-  const place = (value: number) => 50 + Math.max(-1, Math.min(1, value / reach)) * 50;
-  // When most words differ, marking them all marks nothing.
-  const words = differingWords(texts[0], texts[1]).filter((part) => part.word.trim());
-  const alikeEnough = words.filter((part) => part.differs).length <= words.length / 2;
-  const direction = values ? tone(values[0] - values[1]) : '';
-  return (
-    <figure className="pair">
-      {texts.map((text, i) => (
-        <div className="pair-line" key={i}>
-          <i className={i ? 'dot hollow' : 'dot'} aria-label={i ? 'Without the concept' : 'With the concept'} role="img" />
-          <p>{differingWords(text, texts[1 - i]).map((part, k) => part.differs && alikeEnough ? <mark key={k}>{part.word}</mark> : part.word)}</p>
-          {values && <b>{signed(values[i])}</b>}
-        </div>
-      ))}
-      {values && (
-        <div className={`gap ${direction}`} aria-hidden="true">
-          <i className="gap-span" style={{ left: `${Math.min(place(values[0]), place(values[1]))}%`, width: `${Math.abs(place(values[0]) - place(values[1]))}%` }} />
-          <i className="dot" style={{ left: `${place(values[0])}%` }} />
-          <i className="dot hollow" style={{ left: `${place(values[1])}%` }} />
-        </div>
-      )}
-    </figure>
+    <>
+      <Back>All traits</Back>
+      <h1>{concept.label}</h1>
+      <p className="lead">{concept.description}. The brighter the bead, the more it pushes the model’s state this way.</p>
+      <h2>Groups that push towards it</h2>
+      <ul>{helping.slice(0, 10).map(({ group, share }) => <GroupRow key={group.id} group={group} bar={share / helping[0].share}>{percent(share)}</GroupRow>)}</ul>
+      <h2>Strongest single neurons</h2>
+      <ul className="neurons">{view.neurons.map(({ neuron, share }) => {
+        const group = atlas.groups[atlas.group[neuron]];
+        return <li key={neuron} style={hue(group.family)}><button onClick={() => go({ neuron })}><b>{neuronName(atlas, neuron)}</b><i />{group.label}<span>{percent(share)}</span></button></li>;
+      })}</ul>
+      <p className="fine">
+        Measured on two pairs of sentences that differ in this trait. All neurons together supply {percent(total)} of the difference the model ends up with, {percent(rest.share)} of it from neurons with no clear trigger. Attention and the words themselves supply the rest.
+      </p>
+    </>
   );
 }

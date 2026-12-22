@@ -1,5 +1,5 @@
 import type { ModelSpec } from '../types';
-import { MAX_TOKENS, type Batch, type Captured, type Engine } from './engine';
+import { MAX_TOKENS, type Batch, type Captured, type Engine, type Silence } from './engine';
 import { KERNELS } from './kernels.wasm';
 import type { Matrix, Norm, Weights } from './model';
 
@@ -40,7 +40,7 @@ export class CpuEngine implements Engine {
 
   constructor(private spec: ModelSpec, private weights: Weights) {}
 
-  async run(batch: Batch, capture: number[], onLayer?: (layer: number) => void): Promise<Captured> {
+  async run(batch: Batch, capture: number[], { onLayer, silence }: { onLayer?: (layer: number) => void; silence?: Silence } = {}): Promise<Captured> {
     const { spec, room: { kernels, memory } } = this;
     const { rows } = batch;
     const { hiddenSize: dim, intermediateSize: inter, headCount, kvHeadCount, headDim, qkv } = spec;
@@ -115,6 +115,11 @@ export class CpuEngine implements Engine {
       normalise(layer.norm2);
       multiply(normed, layer.up, mixed);
       kernels.activate(mixed, inner, rows, inter, ACTIVATION_MODE[spec.activation], spec.gated ? 1 : 0);
+      if (silence) {
+        for (let n = 0; n < inter; n++) {
+          if (silence.mask[index * inter + n]) for (let row = 0; row < rows; row++) f32[inner / 4 + row * inter + n] = silence.value[index * inter + n];
+        }
+      }
       capture.forEach((row, i) => activations.set(f32.subarray(inner / 4 + row * inter, inner / 4 + (row + 1) * inter), i * neurons + index * inter));
       multiply(inner, layer.down, written);
       if (spec.parallelResidual) kernels.add(x, attended, rows * dim);

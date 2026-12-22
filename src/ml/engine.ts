@@ -3,8 +3,8 @@ import { tableRow, type Weights } from './model';
 
 /** Longest single sentence. Attention keeps its scores in fixed-size shader memory. */
 export const MAX_TOKENS = 128;
-/** Rows processed together: enough for every test sentence of a typical run. */
-const MAX_ROWS = 1024;
+/** Rows processed together: large enough to keep a GPU busy, small enough for its buffers. */
+const MAX_ROWS = 512;
 
 /**
  * Many sentences laid end to end, one row per token. `start` is the row where
@@ -23,9 +23,12 @@ export interface Captured {
   hidden: Float32Array;
 }
 
+/** Neurons held at a fixed value, so the rest of the model runs as if they had nothing to say. */
+export interface Silence { mask: Uint8Array; value: Float32Array }
+
 export interface Engine {
   readonly backend: 'webgpu' | 'cpu';
-  run(batch: Batch, capture: number[], onLayer?: (layer: number) => void): Promise<Captured>;
+  run(batch: Batch, capture: number[], options?: { onLayer?: (layer: number) => void; silence?: Silence }): Promise<Captured>;
 }
 
 function makeBatch(spec: ModelSpec, weights: Weights, sentences: number[][]): Batch {
@@ -53,7 +56,7 @@ function makeBatch(spec: ModelSpec, weights: Weights, sentences: number[][]): Ba
 /** Runs sentences in as few passes as fit, capturing the last token of each, or every token. */
 export async function runSentences(
   spec: ModelSpec, weights: Weights, engine: Engine, sentences: number[][],
-  options: { everyToken?: boolean; onProgress?: (fraction: number) => void } = {},
+  options: { everyToken?: boolean; onProgress?: (fraction: number) => void; silence?: Silence } = {},
 ): Promise<Captured> {
   const groups: number[][][] = [];
   let room = 0;
@@ -77,7 +80,10 @@ export async function runSentences(
       end += ids.length;
       if (!options.everyToken) rows.push(end - 1);
     }
-    const part = await engine.run(makeBatch(spec, weights, group), rows, (layer) => options.onProgress?.((g + (layer + 1) / spec.layerCount) / groups.length));
+    const part = await engine.run(makeBatch(spec, weights, group), rows, {
+      silence: options.silence,
+      onLayer: options.onProgress && ((layer) => options.onProgress!((g + (layer + 1) / spec.layerCount) / groups.length)),
+    });
     out.activations.set(part.activations, at * neurons);
     out.hidden.set(part.hidden, at * spec.hiddenSize);
     at += rows.length;

@@ -1,504 +1,263 @@
-import type { Palette, Rgb } from '../color';
-import { Camera, forward, project, viewProjection, type Mat4, type Vec3 } from './camera';
-import { DISC, pillarHeight, TALL, type SpaceLayout } from './layout';
+import type { Rgb } from '../colors';
+import type { Vec3 } from './camera';
+import type { Layout } from './layout';
 
-const MAX_LAYERS = 96;
-/** Share of an animation spent travelling from the first slide to the last. */
-const WAVE = 0.55;
+/** Uniform arrays are this long. The app knows 35 triggers, plus the unexplained. */
+export const MAX_GROUPS = 48;
 
-const CLOCK = `
-uniform float clock;
-uniform float layers;
-float progress(float layer) {
-  float t = clamp((clock * ${(1 / (1 - WAVE)).toFixed(4)} - layer / layers * ${(WAVE / (1 - WAVE)).toFixed(4)}), 0.0, 1.0);
-  return t * t * (3.0 - 2.0 * t);
-}`;
-
-const PILLAR_VERTEX = `#version 300 es
-in vec3 corner;
-in vec3 normal;
-in vec2 place;
-in float layer;
-in vec2 value;
-in vec2 weight;
-uniform mat4 view;
-uniform vec2 slides[${MAX_LAYERS}]; // position, and 1 if its pillars are shown
-uniform float radius;
-uniform float tall;
-uniform float chosen;
-uniform vec3 more; uniform vec3 less; uniform vec3 none; uniform vec3 ground;
-uniform vec3 eye;
-uniform float dark;
-out vec3 tint;
-${CLOCK}
-void main() {
-  float t = progress(layer);
-  float v = mix(value.x, value.y, t);
-  float w = mix(weight.x, weight.y, t);
-  float strength = min(1.0, abs(v) / ${TALL.toFixed(1)});
-  float height = tall * (0.03 + 0.97 * pow(strength, 0.9)) * mix(0.25, 1.0, w);
-  vec2 slide = slides[int(layer)];
-  float wide = slide.y * radius * mix(0.6, 1.0, w) * (float(gl_InstanceID) == chosen ? 1.5 : 1.0);
-  vec3 p = vec3(slide.x + corner.x * height * slide.y, place + corner.yz * wide);
-  gl_Position = view * vec4(p, 1.0);
-  vec3 stain = mix(none, v < 0.0 ? less : more, pow(min(1.0, abs(v) / 4.0), 0.85));
-  // Lit from above and the viewer's left; feet are darker, where neighbours would block the light.
-  float light = 0.8 + 0.2 * dot(normal, normalize(vec3(0.75, 0.6, 0.35)));
-  light *= mix(mix(0.72, 0.5, dark), 1.0, max(corner.x, 0.35));
-  light += 0.07 * normal.x + dark * 0.12 * strength * corner.x;
-  tint = mix(ground, stain * light, mix(0.13, 1.0, w));
-}`;
-const PILLAR_FRAGMENT = `#version 300 es
-precision mediump float;
-in vec3 tint;
-out vec4 color;
-void main() { color = vec4(tint, 1.0); }`;
-
-const DISC_VERTEX = `#version 300 es
-in vec2 corner;
-uniform mat4 view;
-uniform vec4 disc; // x, y, z, radius
-out vec2 at;
-void main() {
-  at = corner * 1.04;
-  gl_Position = view * vec4(disc.x, disc.yz + at * disc.w, 1.0);
-}`;
-// A slide is barely-there glass with a bright rim. The same shader rings an island.
-const DISC_FRAGMENT = `#version 300 es
+const BEADS = `#version 300 es
 precision highp float;
-in vec2 at;
-uniform vec4 fill;
-uniform vec4 rim;
-uniform float thick; // in pixels
-out vec4 color;
+layout(location=0) in vec3 ball;
+layout(location=1) in vec3 disc;
+layout(location=2) in float group;
+layout(location=3) in float level;
+uniform mat4 view, projection;
+uniform vec4 place[${MAX_GROUPS}];  // centre, how far open
+uniform vec4 light[${MAX_GROUPS}];  // glow, presence, off, ball radius
+uniform vec3 color[${MAX_GROUPS}];
+uniform float bead, scale, leveled, distance_;
+uniform int selected, hovered, dust;
+out vec3 tint;
+out vec4 look;   // glow, presence, off, shade
+out float edge, fog;
 void main() {
-  float d = length(at);
-  float px = fwidth(d);
-  float inside = clamp((1.0 - d) / px + 0.5, 0.0, 1.0);
-  float edge = inside * clamp((d - 1.0) / px + thick + 0.5, 0.0, 1.0);
-  float glass = fill.a * inside * (0.72 + 0.9 * pow(min(d, 1.0), 7.0));
-  float a = max(glass, edge * rim.a);
-  color = vec4(mix(fill.rgb, rim.rgb, edge) * a, a);
+  int g = int(group);
+  vec4 p = place[g], l = light[g];
+  float lag = fract(sin(float(gl_VertexID) * 12.9898) * 43758.5453) * 0.35;
+  float open = smoothstep(0.0, 1.0, clamp(p.w * 1.35 - lag, 0.0, 1.0));
+  vec3 closed = ball * (1.0 + 0.16 * l.x);
+  // Beads swing round the axis on their way, so opening reads as unwinding.
+  float turn = (1.0 - open) * open * 2.4;
+  vec3 at = mix(closed, disc, open);
+  at.yz = mat2(cos(turn), sin(turn), -sin(turn), cos(turn)) * at.yz;
+  vec4 eye = view * vec4(p.xyz + at, 1.0);
+  float size = bead * (g == dust ? mix(0.42, 1.0, open) : 1.0);
+  size *= mix(1.0, 0.62 + 1.1 * level, leveled);
+  // Dust stays behind the subject.
+  if (g == dust) size *= mix(smoothstep(1.0, 1.3, -eye.z / distance_), 1.0, open);
+  bool chosen = gl_VertexID == selected, near = gl_VertexID == hovered;
+  if (chosen) size *= 1.75; else if (near) size *= 1.4;
+  // Beads right in front of the camera would only be in the way.
+  if (!chosen) size *= smoothstep(0.12, 0.3, -eye.z / distance_);
+  gl_Position = projection * eye;
+  gl_PointSize = 2.0 * size * scale / -eye.z + 1.0;
+  edge = 2.0 / gl_PointSize;
+  tint = color[g];
+  float depth = length(ball) / max(l.w, 0.01);
+  look = vec4(max(l.x, level * leveled), max(l.y, level * leveled), l.z, mix(mix(0.35, 1.0, clamp(depth * depth, 0.0, 1.0)), 0.92, open));
+  if (chosen || near) look = vec4(1.0, 1.0, 0.0, 1.0);
+  if (chosen) tint = vec3(1.0, 0.97, 0.92);
+  fog = smoothstep(0.9, 2.3, -eye.z / distance_);
 }`;
 
-const LINK_VERTEX = `#version 300 es
-in vec3 position;
-in vec3 next;
-in vec2 side; // -1 or 1, and distance along 0..1
-in vec4 stain;
-uniform mat4 view;
-uniform vec2 pixels;
-out vec4 tint;
-out float across;
-out float along;
+const BEAD_LIGHT = `#version 300 es
+precision highp float;
+in vec3 tint;
+in vec4 look;
+in float edge, fog;
+out vec4 result;
 void main() {
-  vec4 a = view * vec4(position, 1.0);
-  vec4 b = view * vec4(next, 1.0);
-  vec2 d = normalize((b.xy / b.w - a.xy / a.w) * pixels + 1e-6);
-  a.xy += vec2(-d.y, d.x) * side.x * (stain.a * 3.0 + 1.5) / pixels * a.w * 2.0;
+  vec2 q = gl_PointCoord * 2.0 - 1.0;
+  float r = length(q);
+  float cover = 1.0 - smoothstep(1.0 - edge, 1.0, r);
+  if (cover <= 0.0) discard;
+  vec3 n = vec3(q.x, -q.y, sqrt(max(0.0, 1.0 - r * r)));
+  float key = max(0.0, dot(n, normalize(vec3(-0.45, 0.75, 0.55))));
+  float sky = 0.5 + 0.5 * n.y;
+  float shine = pow(max(0.0, dot(n, normalize(vec3(-0.28, 0.5, 0.82)))), 42.0);
+  float rim = pow(1.0 - n.z, 2.5);
+  vec3 base = tint * tint;
+  vec3 c = base * (0.16 + 0.26 * sky + 0.78 * key) * look.w;
+  c += base * vec3(1.0, 0.7, 0.9) * rim * 0.28 * look.w + vec3(0.3 * shine * look.w);
+  c = mix(c, (base * 1.25 + 0.12) * (0.62 + 0.5 * n.z), 0.85 * look.x);
+  // Off: an ember of its colour and nothing more.
+  c = mix(c, vec3(0.022, 0.017, 0.028) * (0.6 + sky) + base * rim * 0.05, look.z);
+  vec3 air = vec3(0.021, 0.011, 0.031);
+  c = mix(air, c, look.y * (1.0 - 0.65 * fog));
+  result = vec4(sqrt(c), cover);
+}`;
+
+const SKY = `#version 300 es
+void main() { gl_Position = vec4(vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0), 0.0, 1.0); }`;
+
+const SKY_LIGHT = `#version 300 es
+precision highp float;
+uniform vec2 size, middle;
+uniform vec3 glow;
+out vec4 result;
+void main() {
+  vec2 p = gl_FragCoord.xy / size;
+  vec2 d = (gl_FragCoord.xy - middle) / size.y;
+  vec3 c = mix(vec3(0.050, 0.028, 0.066), vec3(0.128, 0.070, 0.155), p.y * p.y);
+  c += glow * 0.16 * exp(-dot(d, d) * 3.2);
+  float grain = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+  result = vec4(c + (grain - 0.5) / 160.0, 1.0);
+}`;
+
+const LINKS = `#version 300 es
+layout(location=0) in vec3 point;
+layout(location=1) in vec3 toward;
+layout(location=2) in vec4 paint;
+layout(location=3) in float side;
+uniform mat4 view, projection;
+uniform vec2 size;
+out vec4 color;
+void main() {
+  vec4 a = projection * view * vec4(point, 1.0), b = projection * view * vec4(toward, 1.0);
+  vec2 way = normalize((b.xy / b.w - a.xy / a.w) * size + 1e-5);
+  a.xy += vec2(-way.y, way.x) * side / size * a.w;
   gl_Position = a;
-  tint = stain;
-  across = side.x;
-  along = side.y;
-}`;
-const LINK_FRAGMENT = `#version 300 es
-precision mediump float;
-in vec4 tint;
-in float across;
-in float along;
-uniform float grown;
-out vec4 color;
-void main() {
-  if (along > grown) discard;
-  float a = smoothstep(1.0, 0.45, abs(across)) * (0.35 + 0.65 * tint.a);
-  color = vec4(tint.rgb * a, a);
+  color = paint;
 }`;
 
-export interface Link { from: number; to: number; weight: number }
+const LINK_LIGHT = `#version 300 es
+precision highp float;
+in vec4 color;
+out vec4 result;
+void main() { result = color; }`;
 
-export interface Look {
-  palette: Palette;
-  ground: Rgb;
-  glass: Rgb;
-  glassAlpha: number;
-  rim: Rgb;
-  rimAlpha: number;
-  ink: Rgb;
-  dark: boolean;
+export interface Link { from: Vec3; to: Vec3; color: Rgb; strength: number }
+
+export interface Frame {
+  view: Float32Array;
+  projection: Float32Array;
+  distance: number;
+  width: number;
+  height: number;
+  ratio: number;
+  /** Middle of the free area in CSS pixels, where the backdrop glows. */
+  middle: [number, number];
+  glow: Rgb;
+  place: Float32Array;
+  light: Float32Array;
+  leveled: number;
+  selected: number;
+  hovered: number;
+  links: Link[];
 }
 
-const SIDES = 6;
+const STEPS = 28;
 
-/** Six-sided pillar standing on the slide, pointing towards the output. Its hidden foot is left out. */
-function pillar(): { points: Float32Array<ArrayBuffer>; indices: Uint16Array } {
-  const points: number[] = [];
-  const indices: number[] = [];
-  for (let i = 0; i < SIDES; i++) {
-    const angle = (i / SIDES) * Math.PI * 2;
-    const [c, s] = [Math.cos(angle), Math.sin(angle)];
-    points.push(0, c, s, 0, c, s, 1, c, s, 0, c, s, 1, c, s, 1, 0, 0);
-    const [a, b] = [i * 3, ((i + 1) % SIDES) * 3];
-    indices.push(a, b, a + 1, a + 1, b, b + 1);
-    if (i > 0 && i < SIDES - 1) indices.push(2, a + 2, b + 2);
-  }
-  return { points: new Float32Array(points), indices: new Uint16Array(indices) };
-}
-
-/** Draws the rack of slides. Asks for frames only while something is moving. */
-export class SpaceRenderer {
-  readonly camera = new Camera({ yaw: 1, pitch: 0.3, distance: 40, target: [0, 0, 0] });
-  /** Called after each frame, so labels can follow. */
-  onFrame: () => void = () => {};
-  matrix: Mat4 = new Float32Array(16);
-  width = 1;
-  height = 1;
-  slides: Float32Array;
-
-  private gl: WebGL2RenderingContext;
-  private programs: Record<'pillar' | 'disc' | 'link', { program: WebGLProgram; at: (name: string) => WebGLUniformLocation | null }>;
-  private vaos: Record<'pillar' | 'disc' | 'link', WebGLVertexArrayObject>;
-  private values: WebGLBuffer;
-  private weights: WebGLBuffer;
-  private linkBuffer: WebGLBuffer;
-  private linkVertices = 0;
-  private linkBegan = 0;
-  private count: number;
-  private from: { value: Float32Array; weight: Float32Array };
-  private to: { value: Float32Array; weight: Float32Array };
-  private began = -1e9;
-  private time = 1;
-  private slideFrom: Float32Array;
-  private slideTo: Float32Array;
-  private slideBegan = -1e9;
-  private open: number | null = null;
-  /** How far the other slides have faded, from 0 to 1. */
-  private openness = 0;
-  private openFrom = 0;
-  private opening = 0;
-  private frame = 0;
-  private chosen = -1;
-  private islands: Array<{ cluster: number; strong: boolean }> = [];
-  private look!: Look;
-  private still = false;
-
-  constructor(private canvas: HTMLCanvasElement, private layout: SpaceLayout) {
-    const gl = canvas.getContext('webgl2', { alpha: true, antialias: true, premultipliedAlpha: true, powerPreference: 'high-performance' });
-    if (!gl) throw new Error('This browser cannot draw in 3D because WebGL 2 is turned off.');
-    this.gl = gl;
-    this.count = layout.y.length;
-    this.slides = layout.slides.slice();
-    this.slideFrom = this.slides;
-    this.slideTo = this.slides;
-    this.from = { value: new Float32Array(this.count), weight: new Float32Array(this.count).fill(1) };
-    this.to = { value: this.from.value.slice(), weight: this.from.weight.slice() };
-    this.programs = {
-      pillar: this.build(PILLAR_VERTEX, PILLAR_FRAGMENT),
-      disc: this.build(DISC_VERTEX, DISC_FRAGMENT),
-      link: this.build(LINK_VERTEX, LINK_FRAGMENT),
-    };
-
-    const buffer = (data: BufferSource | null) => {
-      const made = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, made);
-      if (data) gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-      return made;
-    };
-    const attribute = (program: WebGLProgram, name: string, size: number, stride: number, offset: number, each = 0) => {
-      const at = gl.getAttribLocation(program, name);
-      if (at < 0) return;
-      gl.enableVertexAttribArray(at);
-      gl.vertexAttribPointer(at, size, gl.FLOAT, false, stride * 4, offset * 4);
-      gl.vertexAttribDivisor(at, each);
-    };
-
-    const shape = pillar();
-    const pillars = gl.createVertexArray();
-    gl.bindVertexArray(pillars);
-    buffer(shape.points);
-    attribute(this.programs.pillar.program, 'corner', 3, 6, 0);
-    attribute(this.programs.pillar.program, 'normal', 3, 6, 3);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, shape.indices, gl.STATIC_DRAW);
-    const fixed = new Float32Array(this.count * 3);
-    for (let n = 0; n < this.count; n++) fixed.set([layout.y[n], layout.z[n], layout.layer[n]], n * 3);
-    buffer(fixed);
-    attribute(this.programs.pillar.program, 'place', 2, 3, 0, 1);
-    attribute(this.programs.pillar.program, 'layer', 1, 3, 2, 1);
-    this.values = buffer(null);
-    attribute(this.programs.pillar.program, 'value', 2, 2, 0, 1);
-    this.weights = buffer(null);
-    attribute(this.programs.pillar.program, 'weight', 2, 2, 0, 1);
-
-    const discs = gl.createVertexArray();
-    gl.bindVertexArray(discs);
-    buffer(new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]));
-    attribute(this.programs.disc.program, 'corner', 2, 2, 0);
-
-    const links = gl.createVertexArray();
-    gl.bindVertexArray(links);
-    this.linkBuffer = buffer(null);
-    [['position', 3, 0], ['next', 3, 3], ['side', 2, 6], ['stain', 4, 8]].forEach(([name, size, offset]) => {
-      attribute(this.programs.link.program, name as string, size as number, 12, offset as number);
-    });
-    gl.bindVertexArray(null);
-    this.vaos = { pillar: pillars, disc: discs, link: links };
-    this.upload();
-  }
-
-  private build(vertex: string, fragment: string) {
-    const { gl } = this;
+export function createRenderer(canvas: HTMLCanvasElement, layout: Layout, group: Uint8Array, colors: Rgb[]) {
+  const gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' });
+  if (!gl) return null;
+  const compile = (vertex: string, fragment: string) => {
     const program = gl.createProgram();
-    for (const [type, code] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]] as const) {
-      const shader = gl.createShader(type)!;
-      gl.shaderSource(shader, code);
+    for (const [kind, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]] as const) {
+      const shader = gl.createShader(kind)!;
+      gl.shaderSource(shader, source);
       gl.compileShader(shader);
-      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) ?? 'Shader error');
       gl.attachShader(program, shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS) && !gl.isContextLost()) throw new Error(gl.getShaderInfoLog(shader) ?? 'Shader error');
     }
     gl.linkProgram(program);
-    const known = new Map<string, WebGLUniformLocation | null>();
-    return {
-      program,
-      at: (name: string) => {
-        if (!known.has(name)) known.set(name, gl.getUniformLocation(program, name));
-        return known.get(name)!;
-      },
-    };
-  }
-
-  resize(width: number, height: number) {
-    const ratio = Math.min(2, window.devicePixelRatio || 1);
-    this.width = width;
-    this.height = height;
-    this.canvas.width = Math.max(1, Math.round(width * ratio));
-    this.canvas.height = Math.max(1, Math.round(height * ratio));
-    this.draw(performance.now());
-  }
-
-  setLook(look: Look, still: boolean) {
-    this.look = look;
-    this.still = still;
-    this.wake();
-  }
-
-  private clock(now: number) {
-    return Math.max(0, Math.min(1, (now - this.began) / this.time));
-  }
-
-  /** Where a layer is in the running animation. Mirrors the shader. */
-  private progress(clock: number, layer: number) {
-    const t = Math.max(0, Math.min(1, clock / (1 - WAVE) - (layer / Math.max(1, this.slides.length)) * (WAVE / (1 - WAVE))));
-    return t * t * (3 - 2 * t);
-  }
-
-  private upload() {
-    const { gl } = this;
-    for (const [buffer, a, b] of [[this.values, this.from.value, this.to.value], [this.weights, this.from.weight, this.to.weight]] as const) {
-      const pairs = new Float32Array(this.count * 2);
-      for (let n = 0; n < this.count; n++) {
-        pairs[n * 2] = a[n];
-        pairs[n * 2 + 1] = b[n];
-      }
-      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-      gl.bufferData(gl.ARRAY_BUFFER, pairs, gl.DYNAMIC_DRAW);
-    }
-  }
-
-  /** Grows every pillar to a new value, starting at the input slide and sweeping to the output. */
-  show(value: Float32Array, weight: Float32Array, time: number) {
-    const clock = this.clock(performance.now());
-    const now = { value: new Float32Array(this.count), weight: new Float32Array(this.count) };
-    for (let n = 0; n < this.count; n++) {
-      const t = this.progress(clock, this.layout.layer[n]);
-      now.value[n] = this.from.value[n] + (this.to.value[n] - this.from.value[n]) * t;
-      now.weight[n] = this.from.weight[n] + (this.to.weight[n] - this.from.weight[n]) * t;
-    }
-    this.from = now;
-    this.to = { value: value.slice(), weight: weight.slice() };
-    this.began = performance.now();
-    this.time = this.still ? 1 : time;
-    this.upload();
-    this.wake();
-  }
-
-  /** Slides glide to new resting places; `from` sets where they start, for the opening. */
-  moveSlides(to: Float32Array, open: number | null, from?: Float32Array) {
-    if (open !== null) this.open = open;
-    this.opening = open !== null ? 1 : 0;
-    this.openFrom = this.openness;
-    this.slideFrom = (from ?? this.slides).slice();
-    this.slideTo = to;
-    this.slideBegan = this.still ? -1e9 : performance.now();
-    this.wake();
-  }
-
-  setMarks(chosen: number | null, islands: Array<{ cluster: number; strong: boolean }>) {
-    this.chosen = chosen ?? -1;
-    this.islands = islands;
-    this.wake();
-  }
-
-  /** Curves between neurons on different slides, drawn on from the earlier end. */
-  setLinks(links: Link[], colors: Palette, slides: Float32Array) {
-    const steps = 40;
-    const data: number[] = [];
-    const { y, z, layer } = this.layout;
-    const strongest = Math.max(...links.map((link) => Math.abs(link.weight)), 1e-6);
-    for (const { from, to, weight } of links) {
-      const a: Vec3 = [slides[layer[from]] + this.tip(from), y[from], z[from]];
-      const b: Vec3 = [slides[layer[to]], y[to], z[to]];
-      const reach = (b[0] - a[0]) * 0.5;
-      const point = (t: number): Vec3 => {
-        const u = 1 - t;
-        const [p, q, r, s] = [u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t];
-        return [p * a[0] + q * (a[0] + reach) + r * (b[0] - reach) + s * b[0], (p + q) * a[1] + (r + s) * b[1], (p + q) * a[2] + (r + s) * b[2]];
-      };
-      const stain = [...(weight >= 0 ? colors.more : colors.less), Math.abs(weight) / strongest];
-      for (let i = 0; i < steps; i++) {
-        const here = [...point(i / steps), ...point((i + 1) / steps)];
-        const there = [...point((i + 1) / steps), ...point((i + 2) / steps)];
-        const at = (ends: number[], side: number, t: number) => data.push(...ends, side, t, ...stain);
-        at(here, -1, i / steps); at(here, 1, i / steps); at(there, -1, (i + 1) / steps);
-        at(there, -1, (i + 1) / steps); at(here, 1, i / steps); at(there, 1, (i + 1) / steps);
-      }
-    }
-    const { gl } = this;
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.linkBuffer);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
-    this.linkVertices = data.length / 12;
-    this.linkBegan = this.still ? -1e9 : performance.now();
-    this.wake();
-  }
-
-  /** How far a neuron's pillar currently stands out of its slide. */
-  private tip(n: number) {
-    return pillarHeight(this.to.value[n], this.layout.tall) * (0.25 + 0.75 * this.to.weight[n]);
-  }
-
-  position(n: number): Vec3 {
-    return [this.slides[this.layout.layer[n]] + this.tip(n), this.layout.y[n], this.layout.z[n]];
-  }
-
-  screen(at: Vec3): Vec3 | null {
-    return project(this.matrix, at[0], at[1], at[2], this.width, this.height);
-  }
-
-  /** The front-most pillar under the pointer, or the nearest one within a few pixels. */
-  pick(px: number, py: number): number | null {
-    const m = this.matrix;
-    const { y, z, layer, radius } = this.layout;
-    let found: number | null = null;
-    let best = Infinity;
-    for (let n = 0; n < this.count; n++) {
-      if (this.to.weight[n] < 0.5) continue;
-      const x = this.slides[layer[n]];
-      const a = project(m, x + this.tip(n), y[n], z[n], this.width, this.height);
-      if (!a || Math.abs(a[0] - px) > 120 || Math.abs(a[1] - py) > 120) continue;
-      const b = project(m, x, y[n], z[n], this.width, this.height)!;
-      const dx = b[0] - a[0];
-      const dy = b[1] - a[1];
-      const t = Math.max(0, Math.min(1, ((px - a[0]) * dx + (py - a[1]) * dy) / (dx * dx + dy * dy || 1)));
-      const miss = Math.hypot(px - a[0] - dx * t, py - a[1] - dy * t);
-      const size = (radius * this.height * 1.96) / a[2];
-      if (miss > size + 3) continue;
-      // Direct hits compete on depth; near misses always lose to them.
-      const cost = miss <= size ? a[2] + t * 0.2 : 1000 + miss;
-      if (cost < best) { best = cost; found = n; }
-    }
-    return found;
-  }
-
-  wake() {
-    if (!this.frame) this.frame = requestAnimationFrame(this.tick);
-  }
-
-  private tick = (now: number) => {
-    this.frame = 0;
-    const flying = this.camera.tick(now);
-    const t = Math.max(0, Math.min(1, (now - this.slideBegan) / 1300));
-    const k = 1 - (1 - t) ** 4;
-    this.slides = this.slideTo.map((x, l) => this.slideFrom[l] + (x - this.slideFrom[l]) * k);
-    this.openness = this.openFrom + (this.opening - this.openFrom) * k;
-    this.draw(now);
-    if (flying || t < 1 || this.clock(now) < 1 || (this.linkVertices && now - this.linkBegan < 1000)) this.wake();
+    const names = new Map<string, WebGLUniformLocation | null>();
+    return { program, at: (name: string) => names.get(name) ?? (names.set(name, gl.getUniformLocation(program, name)), names.get(name)!) };
   };
+  const beads = compile(BEADS, BEAD_LIGHT);
+  const sky = compile(SKY, SKY_LIGHT);
+  const wires = compile(LINKS, LINK_LIGHT);
+  const count = group.length;
+  const attribute = (slot: number, width: number, data: Float32Array | Uint8Array, usage: number = gl.STATIC_DRAW) => {
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, data, usage);
+    gl.enableVertexAttribArray(slot);
+    gl.vertexAttribPointer(slot, width, data instanceof Uint8Array ? gl.UNSIGNED_BYTE : gl.FLOAT, false, 0, 0);
+    return buffer;
+  };
+  const blank = gl.createVertexArray();
+  const field = gl.createVertexArray();
+  gl.bindVertexArray(field);
+  attribute(0, 3, layout.ball);
+  attribute(1, 3, layout.disc);
+  attribute(2, 1, group);
+  const levels = attribute(3, 1, new Float32Array(count), gl.DYNAMIC_DRAW);
+  const web = gl.createVertexArray();
+  const webData = gl.createBuffer();
+  gl.bindVertexArray(web);
+  gl.bindBuffer(gl.ARRAY_BUFFER, webData);
+  for (const [slot, width, offset] of [[0, 3, 0], [1, 3, 12], [2, 4, 24], [3, 1, 40]]) {
+    gl.enableVertexAttribArray(slot);
+    gl.vertexAttribPointer(slot, width, gl.FLOAT, false, 44, offset);
+  }
+  const shades = new Float32Array(MAX_GROUPS * 3);
+  colors.forEach((color, g) => shades.set(color, g * 3));
+  gl.enable(gl.DEPTH_TEST);
 
-  private draw(now: number) {
-    const { gl, look, layout } = this;
-    if (!look || this.width < 2) return;
-    const m = this.matrix = viewProjection(this.camera.pose, this.width / this.height);
-    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    gl.enable(gl.DEPTH_TEST);
-    gl.disable(gl.BLEND);
-    gl.depthMask(true);
-
-    let { program, at } = this.programs.pillar;
-    gl.useProgram(program);
-    gl.uniformMatrix4fv(at('view'), false, m);
-    const presence = (l: number) => (this.open === null || l === this.open ? 1 : 1 - this.openness);
-    gl.uniform2fv(at('slides'), [...this.slides].flatMap((x, l) => [x, presence(l)]));
-    gl.uniform1f(at('radius'), layout.radius);
-    gl.uniform1f(at('tall'), layout.tall);
-    gl.uniform1f(at('chosen'), this.chosen);
-    gl.uniform1f(at('clock'), this.clock(now));
-    gl.uniform1f(at('layers'), Math.max(1, this.slides.length));
-    gl.uniform1f(at('dark'), look.dark ? 1 : 0);
-    gl.uniform3fv(at('more'), look.palette.more);
-    gl.uniform3fv(at('less'), look.palette.less);
-    gl.uniform3fv(at('none'), look.palette.none);
-    gl.uniform3fv(at('ground'), look.ground);
-    gl.bindVertexArray(this.vaos.pillar);
-    gl.drawElementsInstanced(gl.TRIANGLES, SIDES * 6 + (SIDES - 2) * 3, gl.UNSIGNED_SHORT, 0, this.count);
-
-    // Glass after everything solid, furthest slide first, so it veils only what is behind it.
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    gl.depthMask(false);
-    ({ program, at } = this.programs.disc);
-    gl.useProgram(program);
-    gl.bindVertexArray(this.vaos.disc);
-    gl.uniformMatrix4fv(at('view'), false, m);
-    const ratio = this.canvas.width / this.width;
-    const order = [...this.slides.keys()];
-    const ahead = forward(this.camera.pose)[0];
-    order.sort((a, b) => (this.slides[b] - this.slides[a]) * Math.sign(ahead));
-    for (const l of order) {
-      // Slides behind the open one stay as outlines; those in front leave the view clear.
-      const seen = Math.max(presence(l), this.open !== null && l < this.open ? 0.3 : 0);
-      if (seen < 0.02) continue;
-      gl.uniform4f(at('disc'), this.slides[l], 0, 0, DISC);
-      gl.uniform4f(at('fill'), ...look.glass, look.glassAlpha * presence(l));
-      gl.uniform4f(at('rim'), ...look.rim, look.rimAlpha * seen);
-      gl.uniform1f(at('thick'), 1.2 * ratio);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-      for (const { cluster, strong } of presence(l) > 0.5 ? this.islands : []) {
-        const island = layout.islands[cluster];
-        gl.uniform4f(at('disc'), this.slides[l] + 0.01, island.y, island.z, island.radius);
-        gl.uniform4f(at('fill'), ...look.ink, 0);
-        gl.uniform4f(at('rim'), ...look.ink, strong ? 0.75 : 0.45);
-        gl.uniform1f(at('thick'), (strong ? 1.5 : 1.1) * ratio);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-      }
-    }
-
-    if (this.linkVertices) {
-      ({ program, at } = this.programs.link);
-      gl.useProgram(program);
-      gl.bindVertexArray(this.vaos.link);
-      gl.uniformMatrix4fv(at('view'), false, m);
-      gl.uniform2f(at('pixels'), this.width, this.height);
-      gl.uniform1f(at('grown'), Math.min(1, (now - this.linkBegan) / 900) * 1.02);
+  return {
+    setLevels(values: Float32Array) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, levels);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, values);
+    },
+    draw(now: Frame) {
+      const [w, h] = [Math.round(now.width * now.ratio), Math.round(now.height * now.ratio)];
+      if (canvas.width !== w || canvas.height !== h) [canvas.width, canvas.height] = [w, h];
+      gl.viewport(0, 0, w, h);
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.depthMask(false);
       gl.disable(gl.DEPTH_TEST);
-      gl.drawArrays(gl.TRIANGLES, 0, this.linkVertices);
-    }
-    gl.bindVertexArray(null);
-    this.onFrame();
-  }
+      gl.useProgram(sky.program);
+      gl.bindVertexArray(blank);
+      gl.uniform2f(sky.at('size'), w, h);
+      gl.uniform2f(sky.at('middle'), now.middle[0] * now.ratio, h - now.middle[1] * now.ratio);
+      gl.uniform3fv(sky.at('glow'), now.glow);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthMask(true);
 
-  dispose() {
-    cancelAnimationFrame(this.frame);
-    this.frame = -1;
-  }
+      gl.useProgram(beads.program);
+      gl.bindVertexArray(field);
+      gl.uniformMatrix4fv(beads.at('view'), false, now.view);
+      gl.uniformMatrix4fv(beads.at('projection'), false, now.projection);
+      gl.uniform4fv(beads.at('place'), now.place);
+      gl.uniform4fv(beads.at('light'), now.light);
+      gl.uniform3fv(beads.at('color'), shades);
+      gl.uniform1f(beads.at('bead'), layout.bead);
+      gl.uniform1f(beads.at('scale'), (now.projection[5] * h) / 2);
+      gl.uniform1f(beads.at('distance_'), now.distance);
+      gl.uniform1f(beads.at('leveled'), now.leveled);
+      gl.uniform1i(beads.at('selected'), now.selected);
+      gl.uniform1i(beads.at('hovered'), now.hovered);
+      gl.uniform1i(beads.at('dust'), colors.length - 1);
+      gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE);
+      gl.drawArrays(gl.POINTS, 0, count);
+      gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
+
+      gl.disable(gl.DEPTH_TEST);
+      this.wire(now, w, h);
+      // The chosen neuron again, over everything, so it is never lost behind its neighbours.
+      if (now.selected >= 0) {
+        gl.useProgram(beads.program);
+        gl.bindVertexArray(field);
+        gl.drawArrays(gl.POINTS, now.selected, 1);
+      }
+    },
+    wire(now: Frame, w: number, h: number) {
+      if (!now.links.length) return;
+      const data: number[] = [];
+      for (const { from, to, color, strength } of now.links) {
+        const lift = Math.hypot(...from.map((value, i) => value - to[i])) * 0.07;
+        const on = (t: number): Vec3 => [0, 1, 2].map((i) => from[i] + (to[i] - from[i]) * t + (i === 1 ? 4 * t * (1 - t) * lift : 0)) as Vec3;
+        const push = (t: number, side: number) => data.push(...on(t), ...on(t + 0.01), ...color, 0.25 + 0.6 * t, side * (1.6 + 3 * strength) * now.ratio * (1.25 - 0.7 * t));
+        for (let s = 0; s <= STEPS; s++) {
+          if (!s) push(0, 1);
+          push(s / STEPS, 1);
+          push(s / STEPS, -1);
+          if (s === STEPS) push(1, -1);
+        }
+      }
+      gl.useProgram(wires.program);
+      gl.bindVertexArray(web);
+      gl.bindBuffer(gl.ARRAY_BUFFER, webData);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.DYNAMIC_DRAW);
+      gl.uniformMatrix4fv(wires.at('view'), false, now.view);
+      gl.uniformMatrix4fv(wires.at('projection'), false, now.projection);
+      gl.uniform2f(wires.at('size'), w, h);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, data.length / 11);
+      gl.disable(gl.BLEND);
+    },
+  };
 }

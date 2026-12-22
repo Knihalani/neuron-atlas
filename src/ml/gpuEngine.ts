@@ -1,6 +1,6 @@
 import type { ModelSpec } from '../types';
 import { ACTIVATION_MODE, rotaryTables } from './cpuEngine';
-import { MAX_TOKENS, type Batch, type Captured, type Engine } from './engine';
+import { MAX_TOKENS, type Batch, type Captured, type Engine, type Silence } from './engine';
 import type { Matrix, Norm, Weights } from './model';
 
 /**
@@ -157,6 +157,17 @@ const ADD = /* wgsl */`
   x[i] += y[i];
 }`;
 
+/** Holds masked neurons at a set value. The buffer has every mask, then every value. */
+const SILENCE = /* wgsl */`
+@group(0) @binding(0) var<storage, read_write> x: array<vec4f>;
+@group(0) @binding(1) var<storage, read> quiet: array<vec4f>;
+@group(0) @binding(2) var<uniform> size: vec4u;
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= size.x || id.y >= size.y) { return; }
+  let i = id.y * size.x + id.x;
+  x[i] = mix(x[i], quiet[size.x + id.x], quiet[id.x]);
+}`;
+
 interface GpuMatrix { data: GPUBuffer; bias: GPUBuffer; pipeline: GPUComputePipeline; inputs: number; outputs: number }
 interface GpuNorm { weight: GPUBuffer; bias: GPUBuffer }
 interface GpuLayer { norm1: GpuNorm; norm2: GpuNorm; qkv: GpuMatrix; attentionOut: GpuMatrix; up: GpuMatrix; down: GpuMatrix }
@@ -170,7 +181,7 @@ export class GpuEngine implements Engine {
     private device: GPUDevice,
     private spec: ModelSpec,
     private layers: GpuLayer[],
-    private pipelines: Record<'norm' | 'rotary' | 'attention' | 'activate' | 'add', GPUComputePipeline>,
+    private pipelines: Record<'norm' | 'rotary' | 'attention' | 'activate' | 'add' | 'silence', GPUComputePipeline>,
     private rotaryTable: GPUBuffer,
   ) {}
 
@@ -214,8 +225,8 @@ export class GpuEngine implements Engine {
     });
     const norm = (n: Norm): GpuNorm => ({ weight: upload(n.weight), bias: n.bias ? upload(n.bias) : zeros });
 
-    const [normP, rotary, attention, activateP, add, layers] = await Promise.all([
-      compile(NORM), compile(ROTARY), compile(ATTENTION), compile(activate(ACTIVATION_MODE[spec.activation], spec.gated)), compile(ADD),
+    const [normP, rotary, attention, activateP, add, silence, layers] = await Promise.all([
+      compile(NORM), compile(ROTARY), compile(ATTENTION), compile(activate(ACTIVATION_MODE[spec.activation], spec.gated)), compile(ADD), compile(SILENCE),
       Promise.all(weights.layers.map(async (layer) => ({
         norm1: norm(layer.norm1), norm2: norm(layer.norm2),
         qkv: await matrix(layer.qkv), attentionOut: await matrix(layer.attentionOut), up: await matrix(layer.up), down: await matrix(layer.down),
@@ -227,7 +238,7 @@ export class GpuEngine implements Engine {
       table = new Float32Array(cosine.length * 2);
       cosine.forEach((value, i) => { table[i * 2] = value; table[i * 2 + 1] = sine[i]; });
     }
-    const engine = new GpuEngine(device, spec, layers, { norm: normP, rotary, attention, activate: activateP, add }, upload(table));
+    const engine = new GpuEngine(device, spec, layers, { norm: normP, rotary, attention, activate: activateP, add, silence }, upload(table));
     const problem = await device.popErrorScope() ?? await device.popErrorScope();
     if (problem) {
       device.destroy();
@@ -236,7 +247,7 @@ export class GpuEngine implements Engine {
     return engine;
   }
 
-  async run(batch: Batch, capture: number[], onLayer?: (layer: number) => void): Promise<Captured> {
+  async run(batch: Batch, capture: number[], { onLayer, silence }: { onLayer?: (layer: number) => void; silence?: Silence } = {}): Promise<Captured> {
     const { device, spec, pipelines } = this;
     const { hiddenSize: dim, intermediateSize: inter, headCount, kvHeadCount, headDim, qkv } = spec;
     const rows = ceil(batch.rows / 4) * 4;
@@ -320,6 +331,14 @@ export class GpuEngine implements Engine {
       normalise(layer.norm2);
       multiply(normed, layer.up, mixed);
       dispatch(pipelines.activate, [mixed, inner, actSize], inter / 32, rows / 8);
+      if (silence?.mask.subarray(index * inter, (index + 1) * inter).some(Boolean)) {
+        const quiet = new Float32Array(inter * 2);
+        quiet.set(silence.mask.subarray(index * inter, (index + 1) * inter));
+        quiet.set(silence.value.subarray(index * inter, (index + 1) * inter), inter);
+        const held = space(inter * 2);
+        device.queue.writeBuffer(held, 0, quiet);
+        dispatch(pipelines.silence, [inner, held, actSize], inter / 32, rows / 8);
+      }
       multiply(inner, layer.down, written);
       if (spec.parallelResidual) addTo(attended);
       addTo(written);

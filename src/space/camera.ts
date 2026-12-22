@@ -1,166 +1,103 @@
 export type Vec3 = [number, number, number];
-export type Mat4 = Float32Array;
 
-export interface Pose {
-  /** Turn around the vertical axis. 0 looks straight at the slides from the output end. */
-  yaw: number;
-  pitch: number;
-  distance: number;
-  target: Vec3;
+/** Looking at `target` from `distance` away. Yaw 0 looks along −z with x to the right. */
+export interface Pose { yaw: number; pitch: number; distance: number; target: Vec3 }
+
+/** Pixels of the canvas covered by panels, so the subject is centred in what is left. */
+export interface Insets { left: number; right: number; top: number; bottom: number }
+
+export const FOCAL = 2.6;
+
+export function axes({ yaw, pitch }: Pick<Pose, 'yaw' | 'pitch'>): { right: Vec3; up: Vec3; back: Vec3 } {
+  const [cy, sy, cp, sp] = [Math.cos(yaw), Math.sin(yaw), Math.cos(pitch), Math.sin(pitch)];
+  return { right: [cy, 0, -sy], up: [-sy * sp, cp, -cy * sp], back: [sy * cp, sp, cy * cp] };
 }
 
-const FOV = 0.5;
-const ease = (t: number) => 1 - (1 - t) ** 4;
-const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
-
-export function forward({ yaw, pitch }: Pose): Vec3 {
-  return [-Math.cos(yaw) * Math.cos(pitch), -Math.sin(pitch), Math.sin(yaw) * Math.cos(pitch)];
-}
-
-function axes(pose: Pose): { right: Vec3; up: Vec3; ahead: Vec3 } {
-  const ahead = forward(pose);
-  const right: Vec3 = [-Math.sin(pose.yaw), 0, -Math.cos(pose.yaw)];
-  const up: Vec3 = [
-    right[1] * ahead[2] - right[2] * ahead[1],
-    right[2] * ahead[0] - right[0] * ahead[2],
-    right[0] * ahead[1] - right[1] * ahead[0],
-  ];
-  return { right, up, ahead };
-}
-
-/** World to clip space, column by column. */
-export function viewProjection(pose: Pose, aspect: number): Mat4 {
-  const { right, up, ahead } = axes(pose);
-  const eye = pose.target.map((value, i) => value - ahead[i] * pose.distance);
-  const dot = (v: Vec3) => v[0] * eye[0] + v[1] * eye[1] + v[2] * eye[2];
-  const f = 1 / Math.tan(FOV / 2);
-  const near = Math.max(0.05, pose.distance * 0.02);
-  const far = pose.distance + 80;
-  const a = (far + near) / (far - near);
-  const b = (2 * far * near) / (far - near);
+/** World to camera space, where −z is ahead. Column by column. */
+export function viewMatrix(pose: Pose): Float32Array {
+  const { right, up, back } = axes(pose);
   const m = new Float32Array(16);
-  for (let i = 0; i < 3; i++) {
-    m[i * 4] = (right[i] * f) / aspect;
-    m[i * 4 + 1] = up[i] * f;
-    m[i * 4 + 2] = ahead[i] * a;
-    m[i * 4 + 3] = ahead[i];
-  }
-  m[12] = (-dot(right) * f) / aspect;
-  m[13] = -dot(up) * f;
-  m[14] = -dot(ahead) * a - b;
-  m[15] = -dot(ahead);
+  [right, up, back].forEach((axis, row) => {
+    axis.forEach((value, column) => { m[column * 4 + row] = value; });
+    m[12 + row] = -axis.reduce((sum, value, i) => sum + value * pose.target[i], 0) - (row === 2 ? pose.distance : 0);
+  });
+  m[15] = 1;
   return m;
 }
 
-/** Clip-space point as [x, y, depth] in pixels, or null when behind the viewer. */
-export function project(m: Mat4, x: number, y: number, z: number, width: number, height: number): Vec3 | null {
-  const w = m[3] * x + m[7] * y + m[11] * z + m[15];
-  if (w <= 0.01) return null;
+/** Camera to clip space. The focal length is relative to the free area's height, so panels never crop the subject. */
+export function projectionMatrix(width: number, height: number, insets: Insets, distance: number): Float32Array {
+  const near = distance * 0.02;
+  const far = distance * 6 + 60;
+  const m = new Float32Array(16);
+  m[0] = (FOCAL * height) / width;
+  m[5] = FOCAL;
+  m[8] = -(insets.left - insets.right) / width;
+  m[9] = (insets.top - insets.bottom) / height;
+  m[10] = -(far + near) / (far - near);
+  m[11] = -1;
+  m[14] = (-2 * far * near) / (far - near);
+  return m;
+}
+
+/** A point in pixels, with its depth ahead of the camera. */
+export function project(view: Float32Array, projection: Float32Array, [x, y, z]: Vec3, width: number, height: number): Vec3 {
+  const at = (row: number) => view[row] * x + view[row + 4] * y + view[row + 8] * z + view[row + 12];
+  const depth = Math.max(1e-3, -at(2));
   return [
-    ((m[0] * x + m[4] * y + m[8] * z + m[12]) / w * 0.5 + 0.5) * width,
-    (0.5 - (m[1] * x + m[5] * y + m[9] * z + m[13]) / w * 0.5) * height,
-    w,
+    ((projection[0] * at(0)) / depth - projection[8] + 1) * width / 2,
+    (1 - (projection[5] * at(1)) / depth + projection[9]) * height / 2,
+    depth,
   ];
 }
 
-/** Closest view from this angle in which all the points fit inside the margins. */
-export function fit(yaw: number, pitch: number, points: Vec3[], width: number, height: number, margin: { x: number; y: number }): Pose {
-  const pose: Pose = { yaw, pitch, distance: 200, target: [0, 0, 0] };
-  const { right, up, ahead } = axes(pose);
-  const f = 1 / Math.tan(FOV / 2);
-  const along = (p: Vec3, v: Vec3) => p[0] * v[0] + p[1] * v[1] + p[2] * v[2];
-  const wide = Math.max(0.2, 1 - (2 * margin.x) / width) * (width / height) / f;
-  const high = Math.max(0.2, 1 - (2 * margin.y) / height) / f;
-  // Each side is a plane through the eye; the eye sits where opposite planes meet.
-  const meet = (v: Vec3, slope: number) => {
-    const high_ = Math.max(...points.map((p) => along(p, v) - slope * along(p, ahead)));
-    const low = Math.min(...points.map((p) => along(p, v) + slope * along(p, ahead)));
-    return { centre: (high_ + low) / 2, back: (low - high_) / 2 / slope };
+/** The closest pose from this angle that shows every ball inside the free part of the canvas. */
+export function frame(yaw: number, pitch: number, balls: Array<{ at: Vec3; radius: number }>, width: number, height: number, insets: Insets): Pose {
+  const { right, up, back } = axes({ yaw, pitch });
+  const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const seen = balls.map(({ at, radius }) => ({ x: dot(at, right), y: dot(at, up), z: dot(at, back), radius }));
+  const freeX = Math.max(80, width - insets.left - insets.right) / height / FOCAL;
+  const freeY = Math.max(80, height - insets.top - insets.bottom) / height / FOCAL;
+  // Each edge of the view is a plane through the camera. The subject fits when the camera is behind the planes that touch it.
+  const span = (value: 'x' | 'y', free: number) => {
+    const slack = Math.hypot(1, free);
+    let low = Infinity;
+    let high = -Infinity;
+    for (const ball of seen) {
+      low = Math.min(low, ball[value] - (ball.radius * slack) - free * ball.z);
+      high = Math.max(high, ball[value] + (ball.radius * slack) + free * ball.z);
+    }
+    return { middle: (low + high) / 2, distance: (high - low) / 2 / free };
   };
-  const across = meet(right, wide);
-  const upward = meet(up, high);
-  const depth = Math.min(across.back, upward.back);
-  const middle = points.reduce((sum, p) => sum + along(p, ahead), 0) / points.length;
-  pose.distance = middle - depth;
-  pose.target = [0, 1, 2].map((i) => right[i] * across.centre + up[i] * upward.centre + ahead[i] * middle) as Vec3;
-  return pose;
+  // Distances are measured from the plane z = 0 of the camera's axes, so shift to the subject's own middle.
+  const h = span('x', freeX);
+  const v = span('y', freeY);
+  const camera = Math.max(h.distance, v.distance);
+  const z = seen.reduce((sum, ball) => sum + ball.z, 0) / seen.length;
+  const target = [0, 1, 2].map((i) => right[i] * h.middle + up[i] * v.middle + back[i] * z) as Vec3;
+  return { yaw, pitch, distance: Math.max(0.5, camera - z), target };
 }
 
-/** Orbit camera with momentum, and flights between poses. */
-export class Camera {
-  pose: Pose;
-  home: Pose;
-  private flight: { from: Pose; to: Pose; began: number; time: number } | null = null;
-  private spin = { yaw: 0, pitch: 0 };
-  private last = 0;
-  held = false;
-
-  constructor(pose: Pose) {
-    this.pose = this.home = pose;
-  }
-
-  flyTo(to: Pose, time: number) {
-    this.spin = { yaw: 0, pitch: 0 };
-    const turn = to.yaw - this.pose.yaw;
-    const yaw = this.pose.yaw + Math.atan2(Math.sin(turn), Math.cos(turn));
-    if (time) this.flight = { from: this.pose, to: { ...to, yaw }, began: performance.now(), time };
-    else { this.flight = null; this.pose = { ...to, yaw }; }
-  }
-
-  private change(next: Partial<Pose>) {
-    this.flight = null;
-    this.pose = { ...this.pose, ...next };
-    this.pose.pitch = Math.max(-1.45, Math.min(1.45, this.pose.pitch));
-    this.pose.distance = Math.max(2.5, Math.min(140, this.pose.distance));
-  }
-
-  orbit(dx: number, dy: number) {
-    const step = { yaw: -dx * 0.006, pitch: dy * 0.006 };
-    this.spin = { yaw: this.spin.yaw * 0.5 + step.yaw * 0.5, pitch: this.spin.pitch * 0.5 + step.pitch * 0.5 };
-    this.change({ yaw: this.pose.yaw + step.yaw, pitch: this.pose.pitch + step.pitch });
-  }
-
-  /** Drags the scene so the point under the pointer stays under it. */
-  pan(dx: number, dy: number, height: number) {
-    const { right, up } = axes(this.pose);
-    const unit = (2 * Math.tan(FOV / 2) * this.pose.distance) / height;
-    this.change({ target: this.pose.target.map((value, i) => value - right[i] * dx * unit + up[i] * dy * unit) as Vec3 });
-  }
-
-  /** Zooms towards a point given in pixels from the centre of the view. */
-  zoom(factor: number, x: number, y: number, height: number) {
-    const before = this.pose.distance;
-    this.change({ distance: before * factor });
-    const kept = 1 - this.pose.distance / before;
-    const { right, up } = axes(this.pose);
-    const unit = (2 * Math.tan(FOV / 2) * before) / height;
-    this.pose.target = this.pose.target.map((value, i) => value + (right[i] * x - up[i] * y) * unit * kept) as Vec3;
-  }
-
-  stopSpin() {
-    this.spin = { yaw: 0, pitch: 0 };
-  }
-
-  /** Advances one frame. Returns whether the view is still moving. */
-  tick(now: number): boolean {
-    const frames = Math.min(3, (now - this.last) / 16.7);
-    this.last = now;
-    if (this.flight) {
-      const { from, to, began, time } = this.flight;
-      const t = Math.min(1, Math.max(0, now - began) / time);
-      const k = ease(t);
-      this.pose = {
-        yaw: lerp(from.yaw, to.yaw, k), pitch: lerp(from.pitch, to.pitch, k), distance: lerp(from.distance, to.distance, k),
-        target: from.target.map((value, i) => lerp(value, to.target[i], k)) as Vec3,
-      };
-      if (t === 1) this.flight = null;
-      return true;
+/** Moves a value towards its goal like a damped spring: gentle start, no overshoot. */
+export class Spring {
+  speed = 0;
+  constructor(public value: number, public goal = value) {}
+  step(dt: number, time: number): boolean {
+    const omega = 2 / Math.max(1e-4, time);
+    const x = omega * dt;
+    const decay = 1 / (1 + x + 0.48 * x * x + 0.235 * x * x * x);
+    const change = this.value - this.goal;
+    const temp = (this.speed + omega * change) * dt;
+    this.speed = (this.speed - omega * temp) * decay;
+    this.value = this.goal + (change + temp) * decay;
+    if (Math.abs(this.value - this.goal) < 1e-4 && Math.abs(this.speed) < 1e-3) {
+      this.jump(this.goal);
+      return false;
     }
-    const speed = Math.abs(this.spin.yaw) + Math.abs(this.spin.pitch);
-    if (this.held || speed < 0.0004) return false;
-    this.pose = { ...this.pose, yaw: this.pose.yaw + this.spin.yaw * frames, pitch: Math.max(-1.45, Math.min(1.45, this.pose.pitch + this.spin.pitch * frames)) };
-    const drag = 0.92 ** frames;
-    this.spin = { yaw: this.spin.yaw * drag, pitch: this.spin.pitch * drag };
     return true;
+  }
+  jump(to: number) {
+    this.value = this.goal = to;
+    this.speed = 0;
   }
 }
