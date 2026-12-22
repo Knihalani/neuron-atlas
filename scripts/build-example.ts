@@ -1,12 +1,32 @@
 // Rebuilds the atlas the app opens with. Needed whenever src/probes.ts changes.
 // Usage: npm run build:example -- <folder with distilgpt2 config, tokenizer and model.safetensors>
-import { mkdir, writeFile } from 'node:fs/promises';
-import { encodeSnapshot } from '../src/ml/snapshot';
-import { analyzeFolder } from './node-model';
+import { openAsBlob } from 'node:fs';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { analyzeModel } from '../src/ml/analyzeModel';
+import { openUpload } from '../src/ml/checkpoint';
+import { CpuEngine } from '../src/ml/cpuEngine';
+import { Explainer } from '../src/ml/effects';
+import { MAX_TOKENS } from '../src/ml/engine';
+import { loadWeights, modelSpecFromConfig } from '../src/ml/model';
+import { encodeNotes, encodeSnapshot } from '../src/ml/snapshot';
+import { openTokenizer } from '../src/ml/tokenizer';
 
 const folder = process.argv[2];
 if (!folder) throw new Error('Pass the path of a distilgpt2 model folder');
-const { atlas } = await analyzeFolder(folder, 'distilgpt2');
-await mkdir('public', { recursive: true });
+const names = await readdir(folder);
+const read = async (name: string) => (names.includes(name) ? readFile(join(folder, name), 'utf8') : undefined);
+
+const files = await Promise.all(names.map(async (path) => ({ path, file: new File([await openAsBlob(join(folder, path))], path) })));
+const checkpoint = await openUpload(files);
+const spec = modelSpecFromConfig(JSON.parse((await read('config.json'))!) as Record<string, unknown>, checkpoint.parameterCount, 'distilgpt2');
+const [weights, codec] = await Promise.all([loadWeights(spec, checkpoint), openTokenizer(read)]);
+const atlas = await analyzeModel(spec, weights, new CpuEngine(spec, weights), codec, MAX_TOKENS);
 await writeFile('public/example.atlas', encodeSnapshot(atlas));
-console.log(`public/example.atlas: ${atlas.neuronCount} neurons, ${atlas.probes.length} probe sentences`);
+console.log(`public/example.atlas: ${atlas.neuronCount} neurons in ${atlas.clusters.length} groups`);
+
+const explainer = new Explainer(spec, weights, async () => (
+  weights.tied ? weights.embeddings : (await checkpoint.fetch([weights.unembedding])).get(weights.unembedding)!
+), codec.text);
+await writeFile('public/example.notes', encodeNotes(await explainer.explain([...atlas.concept.keys()])));
+console.log('public/example.notes: what each neuron writes and connects to');

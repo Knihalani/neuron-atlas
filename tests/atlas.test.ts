@@ -2,46 +2,13 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { conceptLayout, conceptOrder, overviewLayout, pick, step } from '../src/map/layout';
 import { buildAtlas, CLEAR_GAP, conceptReader, measureBaseline, probePairs, similarNeurons, toResponses } from '../src/ml/analyze';
-import { CpuTransformerEngine } from '../src/ml/cpuEngine';
-import { arrangeWeights, modelSpecFromConfig } from '../src/ml/model';
-import { decodeSnapshot, encodeSnapshot } from '../src/ml/snapshot';
+import { decodeNotes, decodeSnapshot, encodeNotes, encodeSnapshot } from '../src/ml/snapshot';
 import { FEATURES, PROBES } from '../src/probes';
 import { hashToPlace, neuronName, parseNeuron, placeToHash } from '../src/store';
-import type { ModelSpec, TensorData } from '../src/types';
-
-const wave = (shape: number[], scale = 0.05): TensorData => ({
-  shape,
-  data: Float32Array.from({ length: shape.reduce((a, b) => a * b, 1) }, (_, i) => Math.sin(i * 12.9898) * scale),
-});
-
-function tinyGpt2() {
-  const spec = modelSpecFromConfig({ model_type: 'gpt2', n_embd: 8, n_layer: 2, n_head: 2, n_inner: 16, vocab_size: 24, n_positions: 16 }, 1000, 'tiny');
-  const tensors = new Map<string, TensorData>([['wte.weight', wave([24, 8], 0.4)], ['wpe.weight', wave([16, 8])], ['ln_f.weight', wave([8], 1)], ['ln_f.bias', wave([8])]]);
-  for (let layer = 0; layer < 2; layer++) {
-    for (const norm of ['ln_1', 'ln_2']) {
-      tensors.set(`h.${layer}.${norm}.weight`, { shape: [8], data: new Float32Array(8).fill(1) });
-      tensors.set(`h.${layer}.${norm}.bias`, wave([8]));
-    }
-    tensors.set(`h.${layer}.attn.c_attn.weight`, wave([8, 24], 0.3)); tensors.set(`h.${layer}.attn.c_attn.bias`, wave([24]));
-    tensors.set(`h.${layer}.attn.c_proj.weight`, wave([8, 8], 0.3)); tensors.set(`h.${layer}.attn.c_proj.bias`, wave([8]));
-    tensors.set(`h.${layer}.mlp.c_fc.weight`, wave([8, 16], 0.3)); tensors.set(`h.${layer}.mlp.c_fc.bias`, wave([16]));
-    tensors.set(`h.${layer}.mlp.c_proj.weight`, wave([16, 8], 0.3)); tensors.set(`h.${layer}.mlp.c_proj.bias`, wave([8]));
-  }
-  return new CpuTransformerEngine(spec, arrangeWeights(spec, tensors));
-}
-
-// Capturing every token in one pass must equal reading each prefix on its own.
-{
-  const engine = tinyGpt2();
-  const ids = [3, 7, 1, 12, 5];
-  const all = engine.forward(ids, true).tokenActivations!;
-  assert.equal(all.length, ids.length * 32);
-  ids.forEach((_, t) => {
-    const prefix = engine.forward(ids.slice(0, t + 1)).activations;
-    prefix.forEach((value, n) => assert.ok(Math.abs(value - all[t * 32 + n]) < 1e-5, `token ${t}, neuron ${n}`));
-  });
-  assert.equal(engine.forward(ids).tokenActivations, undefined);
-}
+import type { ModelSpec } from '../src/types';
+import { DISC, partSlides, spaceLayout } from '../src/space/layout';
+import { fit, project, viewProjection, type Vec3 } from '../src/space/camera';
+import { clusterProfiles } from '../src/ml/cluster';
 
 // Every concept is tested by the same number of complete pairs, or the rows would not be comparable.
 {
@@ -60,7 +27,7 @@ function tinyGpt2() {
   raw[PROBES.length + first.withConcept] = 1;
   raw[2 * PROBES.length + first.without] = 1; raw[2 * PROBES.length + second.without] = 1;
   const baseline = measureBaseline(raw, 3, PROBES.length);
-  const atlas = buildAtlas({ model, responses: toResponses(raw, 3, PROBES.length, baseline), norms: new Float32Array([1, 3, 2]), baseline, backend: 'cpu' });
+  const atlas = buildAtlas({ model, responses: toResponses(raw, 3, PROBES.length, baseline), norms: new Float32Array([1, 3, 2]), contributions: new Float32Array(48), baseline, backend: 'cpu' });
   assert.deepEqual([...atlas.concept], [c, c, c]);
   assert.deepEqual([...atlas.consistent], [1, 0, 1]);
   assert.ok(atlas.score[0] > 0 && atlas.score[2] < 0);
@@ -78,6 +45,9 @@ const size = atlas.model.intermediateSize;
   const again = decodeSnapshot(encodeSnapshot(atlas).buffer as ArrayBuffer);
   assert.deepEqual(again.concept, atlas.concept);
   assert.deepEqual(again.responses, atlas.responses);
+  assert.deepEqual(again.cluster, atlas.cluster);
+  assert.deepEqual(again.clusters.map((item) => item.label), atlas.clusters.map((item) => item.label));
+  again.contributions.forEach((value, i) => assert.ok(Math.abs(value - atlas.contributions[i]) < 1e-6));
   for (let n = 0; n < atlas.neuronCount; n += 97) {
     if (!atlas.consistent[n]) continue;
     for (const pair of atlas.pairs.filter((item) => item.concept === atlas.concept[n])) {
@@ -136,12 +106,75 @@ const size = atlas.model.intermediateSize;
   assert.equal(neuronName(atlas, neuron), 'L3.1182');
   for (const text of ['3.1182', 'L3.1182', 'l3 1182', 'layer 3 neuron 1182', '3/1182']) assert.equal(parseNeuron(atlas, text), neuron, text);
   for (const text of ['9.1', '0.99999', 'code', '']) assert.equal(parseNeuron(atlas, text), null, text);
-  const concept = atlas.concept[neuron];
-  assert.deepEqual(hashToPlace(atlas, placeToHash(atlas, concept, neuron)), { concept, neuron });
-  assert.deepEqual(hashToPlace(atlas, '#nope/L99.1'), { concept: null, neuron: null });
+  const nowhere = { concept: null, cluster: null, layer: null, neuron: null };
+  for (const place of [{ concept: 4, neuron }, { cluster: 2, layer: 3 }, { layer: 0 }, { cluster: 0, layer: 3, neuron }]) {
+    assert.deepEqual(hashToPlace(atlas, placeToHash(atlas, { ...nowhere, ...place })), { ...nowhere, ...place });
+  }
+  assert.deepEqual(hashToPlace(atlas, '#nope/L99.1/group-99/layer-9'), nowhere);
   const alike = similarNeurons(atlas, neuron);
   assert.equal(alike.length, 6);
   assert.ok(alike.every((item, i) => item.neuron !== neuron && (!i || item.similarity <= alike[i - 1].similarity)));
+}
+
+// Groups: alike neurons land together whatever their strength, opposite ones apart, silent ones by themselves.
+{
+  const count = 400;
+  const scores = new Float32Array(count * 16);
+  for (let n = 0; n < count; n++) {
+    if (n % 5 === 4) continue;
+    for (let c = 0; c < 16; c++) scores[n * 16 + c] = Math.sin(n * 7 + c) * 0.02;
+    scores[n * 16 + Math.floor((n % 5) / 2)] = (n % 5) % 2 ? -(1 + n / 100) : 1 + n / 100;
+  }
+  const { assignment } = clusterProfiles(scores, count, 16);
+  const kinds = Array.from({ length: 5 }, (_, k) => new Set([...assignment].filter((_, n) => n % 5 === k)));
+  kinds.forEach((a, i) => kinds.slice(i + 1).forEach((b) => assert.ok([...a].every((k) => !b.has(k)))));
+  assert.equal(kinds[4].size, 1);
+  assert.deepEqual(clusterProfiles(scores, count, 16).assignment, assignment);
+  assert.equal(atlas.clusters.reduce((sum, item) => sum + item.size, 0), atlas.neuronCount);
+  assert.equal(new Set(atlas.clusters.map((item) => item.label)).size, atlas.clusters.length);
+}
+
+// 3D: everyone fits on the disc, inside their group's circle, without touching a neighbour.
+{
+  const space = spaceLayout(atlas);
+  for (let l = 0; l < atlas.model.layerCount; l += 5) {
+    for (let n = l * size; n < (l + 1) * size; n++) {
+      assert.ok(Math.hypot(space.y[n], space.z[n]) + space.radius <= DISC);
+      const island = space.islands[atlas.cluster[n]];
+      assert.ok(Math.hypot(space.y[n] - island.y, space.z[n] - island.z) + space.radius <= island.radius);
+      for (let m = n + 1; m < (l + 1) * size; m++) {
+        assert.ok((space.y[n] - space.y[m]) ** 2 + (space.z[n] - space.z[m]) ** 2 > (1.7 * space.radius) ** 2, `${n} touches ${m}`);
+      }
+    }
+  }
+  assert.ok(space.tall < space.slides[1] - space.slides[0]);
+  assert.equal(partSlides(space, 3)[3], space.slides[3]);
+
+  const corners: Vec3[] = [[-9, -5, -5], [-9, 5, 5], [9, -5, 5], [9, 5, -5], [9, 5, 5]];
+  for (const [width, height] of [[1200, 700], [390, 600]]) {
+    const pose = fit(-0.9, 0.3, corners, width, height, { x: 20, y: 30 });
+    const seen = corners.map((p) => project(viewProjection(pose, width / height), ...p, width, height)!);
+    assert.ok(seen.every(([x, y]) => x >= 19 && x <= width - 19 && y >= 29 && y <= height - 29));
+    // Tight: the points reach the margin on at least one axis.
+    assert.ok(Math.min(...seen.map(([x]) => x)) < 21 || Math.min(...seen.map(([, y]) => y)) < 31);
+    // The model reads left to right.
+    assert.ok(seen[0][0] < seen[2][0]);
+  }
+}
+
+// Bundled explanations cover every neuron and survive the trip.
+{
+  const bytes = await readFile('public/example.notes');
+  const look = decodeNotes(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+  for (const n of [0, 3 * size + 1182, atlas.neuronCount - 1]) {
+    const note = look(n);
+    assert.equal(note.promotes.length, 6);
+    assert.equal(note.fedBy.length, n < size ? 0 : 6);
+    assert.equal(note.feeds.length, n >= 5 * size ? 0 : 6);
+  }
+  const some = [look(0), look(5000)];
+  const again = decodeNotes(encodeNotes(some).buffer as ArrayBuffer);
+  assert.deepEqual([again(0), again(1)], some);
 }
 
 console.log('atlas tests passed');

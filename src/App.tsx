@@ -27,9 +27,10 @@ export default function App() {
       }
       if (event.key !== 'Escape' || document.querySelector(':popover-open')) return;
       if (typing) return target.blur();
-      const { concept, neuron, go, reading, clearReading } = useAtlas.getState();
+      const { concept, cluster, layer, neuron, go, reading, clearReading } = useAtlas.getState();
       if (neuron !== null) go({ neuron: null });
-      else if (concept !== null) go({ concept: null });
+      else if (layer !== null) go({ layer: null });
+      else if (concept !== null || cluster !== null) go({ concept: null, cluster: null });
       else if (reading) clearReading();
     };
     window.addEventListener('keydown', onKey);

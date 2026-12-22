@@ -39,6 +39,30 @@ export function useTokenResponses(atlas: Atlas): Float32Array | null {
   );
 }
 
+/**
+ * The number each pillar or square shows: the live response while a sentence is
+ * being read, else the chosen concept, else each neuron's own clearest concept.
+ */
+export function useNeuronValues(atlas: Atlas): Float32Array {
+  const responses = useTokenResponses(atlas);
+  const concept = useAtlas((s) => s.concept);
+  const lens = useAtlas((s) => s.lens);
+  return useMemo(() => {
+    if (responses) return responses;
+    const width = atlas.concepts.length;
+    // Pairs that disagree say nothing reliable, so those stay grey and sit between the two colours.
+    if (concept === null) return atlas.score.map((score, n) => (atlas.consistent[n] ? score : score * 1e-3));
+    if (lens === 'response') return atlas.score.map((_, n) => atlas.scores[n * width + concept]);
+    let most = 0;
+    for (let n = 0; n < atlas.neuronCount; n++) most = Math.max(most, Math.abs(atlas.contributions[n * width + concept]));
+    // A few neurons supply most of a concept. The root keeps the smaller ones visible beside them.
+    return atlas.score.map((_, n) => {
+      const share = atlas.contributions[n * width + concept] / (most || 1);
+      return Math.sign(share) * Math.sqrt(Math.abs(share)) * 6;
+    });
+  }, [atlas, responses, concept, lens]);
+}
+
 /** tokens × concepts for the typed sentence. */
 export function useConceptReadings(atlas: Atlas): Float32Array[] | null {
   const reading = useAtlas((s) => s.reading);

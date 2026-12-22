@@ -1,30 +1,42 @@
 import { create } from 'zustand';
-import { decodeSnapshot } from './ml/snapshot';
-import type { Atlas, ModelSource, Reading, WorkerInMessage, WorkerOutMessage } from './types';
+import { decodeNotes, decodeSnapshot } from './ml/snapshot';
+import type { Atlas, Explanation, ModelSource, Reading, WorkerInMessage, WorkerOutMessage } from './types';
 
 export type EngineState = 'off' | 'loading' | 'ready';
 
-/** What a pointer is resting on. Shared, so a list row and its square on the map light up together. */
+/** Where the reader is. Mirrored in the URL, so Back works and places can be shared. */
+export interface Place {
+  concept: number | null;
+  cluster: number | null;
+  layer: number | null;
+  neuron: number | null;
+}
+
+/** What a pointer is resting on. Shared, so a list row and its pillar light up together. */
 export interface Hover {
   neuron: number | null;
   concept: number | null;
+  cluster: number | null;
 }
 
-interface AtlasState {
+interface AtlasState extends Place {
   atlas: Atlas | null;
   engine: EngineState;
   /** A model being fetched or analysed. The current atlas stays usable meanwhile. */
   job: { name: string; detail: string; progress: number } | null;
   error: string | null;
 
-  /** Where the reader is. Mirrored in the URL, so Back works and places can be shared. */
-  concept: number | null;
-  neuron: number | null;
   hover: Hover;
+  view: 'space' | 'flat';
+  /** With a concept chosen: show what responds to it, or what makes the model express it. */
+  lens: 'response' | 'contribution';
+  /** What the chosen neuron does to the rest of the model, once known. */
+  explanation: (Explanation & { neuron: number }) | null;
 
   reading: Reading | null;
   token: number;
   readingBusy: boolean;
+  playing: boolean;
 
   openExample: () => Promise<void>;
   openModel: (source: ModelSource) => void;
@@ -32,7 +44,10 @@ interface AtlasState {
   read: (text: string) => void;
   clearReading: () => void;
   setToken: (token: number) => void;
-  go: (place: { concept?: number | null; neuron?: number | null }) => void;
+  setPlaying: (playing: boolean) => void;
+  setView: (view: AtlasState['view']) => void;
+  setLens: (lens: AtlasState['lens']) => void;
+  go: (place: Partial<Place>) => void;
   setHover: (hover: Partial<Hover>) => void;
   dismissError: () => void;
 }
@@ -43,8 +58,13 @@ let source: ModelSource = { kind: 'repo', repoId: 'distilgpt2' };
 let waitingText: string | null = null;
 let readId = 0;
 
-const NOWHERE = { concept: null, neuron: null, hover: { neuron: null, concept: null } };
-const NO_READING = { reading: null, token: 0, readingBusy: false };
+/** Explanations shipped with the example. Other models are explained by the worker, on request. */
+let notes: ReturnType<typeof decodeNotes> | null = null;
+
+const NO_HOVER: Hover = { neuron: null, concept: null, cluster: null };
+const START: Place = { concept: null, cluster: null, layer: null, neuron: null };
+const NOWHERE = { ...START, hover: NO_HOVER, explanation: null };
+const NO_READING = { reading: null, token: 0, readingBusy: false, playing: false };
 
 export function sourceLabel(from: ModelSource): string {
   if (from.kind === 'repo') return from.repoId;
@@ -57,9 +77,11 @@ export function neuronName(atlas: Atlas, neuron: number): string {
   return `L${Math.floor(neuron / size)}.${neuron % size}`;
 }
 
-export function placeToHash(atlas: Atlas, concept: number | null, neuron: number | null): string {
+export function placeToHash(atlas: Atlas, { concept, cluster, layer, neuron }: Place): string {
   const parts: string[] = [];
   if (concept !== null) parts.push(atlas.concepts[concept].id);
+  if (cluster !== null) parts.push(`group-${cluster + 1}`);
+  if (layer !== null) parts.push(`layer-${layer}`);
   if (neuron !== null) parts.push(neuronName(atlas, neuron));
   return parts.length ? `#${parts.join('/')}` : '';
 }
@@ -73,21 +95,30 @@ export function parseNeuron(atlas: Atlas, text: string): number | null {
   return layer * atlas.model.intermediateSize + unit;
 }
 
-export function hashToPlace(atlas: Atlas, hash: string): { concept: number | null; neuron: number | null } {
-  let concept: number | null = null;
-  let neuron: number | null = null;
+export function hashToPlace(atlas: Atlas, hash: string): Place {
+  const place = { ...START };
   for (const part of decodeURIComponent(hash.replace(/^#/, '')).split('/')) {
-    const index = atlas.concepts.findIndex((item) => item.id === part);
-    if (index >= 0) concept = index;
-    else neuron = parseNeuron(atlas, part) ?? neuron;
+    const concept = atlas.concepts.findIndex((item) => item.id === part);
+    const [, kind, number] = /^(group|layer)-(\d+)$/.exec(part) ?? [];
+    if (concept >= 0) place.concept = concept;
+    else if (kind === 'group' && atlas.clusters[Number(number) - 1]) place.cluster = Number(number) - 1;
+    else if (kind === 'layer' && Number(number) < atlas.model.layerCount) place.layer = Number(number);
+    else place.neuron = parseNeuron(atlas, part) ?? place.neuron;
   }
-  // A concept view only draws its own neurons, so follow the neuron if they differ.
-  if (concept !== null && neuron !== null) concept = atlas.concept[neuron];
-  return { concept, neuron };
+  if (place.concept !== null) place.cluster = null;
+  return place;
 }
 
 export const useAtlas = create<AtlasState>((set, get) => {
   const send = (message: WorkerInMessage) => worker?.postMessage(message);
+
+  /** Looks up what the chosen neuron does, from the bundled notes or the running model. */
+  const explain = () => {
+    const { neuron, explanation, engine } = get();
+    if (neuron === null || explanation?.neuron === neuron) return;
+    if (notes) set({ explanation: { ...notes(neuron), neuron } });
+    else if (engine === 'ready') send({ type: 'explain', neuron });
+  };
 
   const stop = () => {
     worker?.terminate();
@@ -113,6 +144,7 @@ export const useAtlas = create<AtlasState>((set, get) => {
           break;
         case 'atlas':
           source = from;
+          notes = null;
           history.replaceState(null, '', location.pathname + location.search);
           set({ atlas: message.atlas, engine: 'ready', job: null, ...NOWHERE, ...NO_READING });
           break;
@@ -125,9 +157,11 @@ export const useAtlas = create<AtlasState>((set, get) => {
           }
           break;
         case 'reading':
-          if (message.id === readId) {
-            set({ reading: message.reading, token: message.reading.tokens.length - 1, readingBusy: false });
-          }
+          // Start at the first word and play, so the sentence is seen moving through the model.
+          if (message.id === readId) set({ reading: message.reading, token: 0, readingBusy: false, playing: message.reading.tokens.length > 1 });
+          break;
+        case 'explanation':
+          if (message.neuron === get().neuron) set({ explanation: { ...message.explanation, neuron: message.neuron } });
           break;
         case 'read-error':
           if (message.id === readId) set({ readingBusy: false, error: message.error });
@@ -139,6 +173,11 @@ export const useAtlas = create<AtlasState>((set, get) => {
     send({ type: 'load', source: from, baseline });
   };
 
+  // Runs after the first state exists, then whenever the choice of neuron or the engine changes.
+  queueMicrotask(() => useAtlas.subscribe((now, before) => {
+    if (now.neuron !== before.neuron || now.engine !== before.engine) explain();
+  }));
+
   return {
     atlas: null,
     engine: 'off',
@@ -146,6 +185,8 @@ export const useAtlas = create<AtlasState>((set, get) => {
     error: null,
     ...NOWHERE,
     ...NO_READING,
+    view: 'space',
+    lens: 'response',
 
     async openExample() {
       try {
@@ -153,6 +194,11 @@ export const useAtlas = create<AtlasState>((set, get) => {
         if (!response.ok) throw new Error(`The example atlas could not be loaded (${response.status}).`);
         const atlas = decodeSnapshot(await response.arrayBuffer());
         set({ atlas, ...hashToPlace(atlas, location.hash) });
+        // The map comes first. These only add to what a chosen neuron says about itself.
+        const more = await fetch(`${import.meta.env.BASE_URL}example.notes`);
+        if (!more.ok || get().atlas !== atlas) return;
+        notes = decodeNotes(await more.arrayBuffer());
+        explain();
       } catch (error) {
         set({ error: error instanceof Error ? error.message : String(error) });
       }
@@ -189,25 +235,37 @@ export const useAtlas = create<AtlasState>((set, get) => {
     setToken(token) {
       set({ token });
     },
+    setPlaying(playing) {
+      const { reading, token } = get();
+      set({ playing, token: playing && reading && token === reading.tokens.length - 1 ? 0 : token });
+    },
+    setView(view) {
+      set({ view });
+    },
+    setLens(lens) {
+      set({ lens });
+    },
     go(place) {
-      const { atlas, concept, neuron } = get();
+      const { atlas, concept, cluster, layer, neuron } = get();
       if (!atlas) return;
-      const next = {
-        concept: place.concept === undefined ? concept : place.concept,
-        neuron: place.neuron === undefined ? neuron : place.neuron,
-      };
-      if (next.concept !== null && next.neuron !== null) next.concept = atlas.concept[next.neuron];
-      if (next.concept === concept && next.neuron === neuron) return;
-      const url = location.pathname + location.search + placeToHash(atlas, next.concept, next.neuron);
+      const now = { concept, cluster, layer, neuron };
+      const next = { ...now, ...place };
+      // A concept and a group are two ways of asking about the same neurons. The newest question wins.
+      if (place.concept != null) next.cluster = null;
+      else if (place.cluster != null) next.concept = null;
+      if (next.layer !== null && next.neuron !== null && place.neuron != null) next.layer = Math.floor(next.neuron / atlas.model.intermediateSize);
+      const hash = placeToHash(atlas, next);
+      if (hash === placeToHash(atlas, now)) return;
+      const url = location.pathname + location.search + hash;
       // Stepping from neuron to neuron is one visit, or Back would replay every arrow key.
       if (neuron !== null && next.neuron !== null) history.replaceState(null, '', url);
       else history.pushState(null, '', url);
-      set({ ...next, hover: { neuron: null, concept: null } });
+      set({ ...next, hover: NO_HOVER });
     },
     setHover(hover) {
       const now = get().hover;
       const next = { ...now, ...hover };
-      if (next.neuron !== now.neuron || next.concept !== now.concept) set({ hover: next });
+      if (next.neuron !== now.neuron || next.concept !== now.concept || next.cluster !== now.cluster) set({ hover: next });
     },
     dismissError() {
       set({ error: null });
@@ -218,7 +276,7 @@ export const useAtlas = create<AtlasState>((set, get) => {
 export function followHistory(): () => void {
   const sync = () => {
     const { atlas } = useAtlas.getState();
-    if (atlas) useAtlas.setState(hashToPlace(atlas, location.hash));
+    if (atlas) useAtlas.setState({ ...hashToPlace(atlas, location.hash), hover: NO_HOVER });
   };
   window.addEventListener('popstate', sync);
   return () => window.removeEventListener('popstate', sync);

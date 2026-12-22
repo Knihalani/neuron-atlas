@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { css, mix, palette, signed } from '../color';
 import { useConceptReadings, useDark } from '../hooks';
 import { neuronName, useAtlas } from '../store';
@@ -21,11 +21,23 @@ export function SentenceBar({ atlas }: { atlas: Atlas }) {
   const read = useAtlas((s) => s.read);
   const clear = useAtlas((s) => s.clearReading);
   const setToken = useAtlas((s) => s.setToken);
+  const playing = useAtlas((s) => s.playing);
+  const setPlaying = useAtlas((s) => s.setPlaying);
   const readings = useConceptReadings(atlas);
   const dark = useDark();
   const [text, setText] = useState('');
   const input = useRef<HTMLInputElement>(null);
   const needsModel = engine === 'off';
+  const isExample = atlas.backend === 'example';
+
+  useEffect(() => {
+    if (!playing || !reading) return;
+    const timer = setTimeout(() => {
+      if (token < reading.tokens.length - 1) setToken(token + 1);
+      else setPlaying(false);
+    }, 520);
+    return () => clearTimeout(timer);
+  }, [playing, reading, token, setToken, setPlaying]);
 
   // Words take the colour of whatever is selected, so you can see where in the sentence it responds.
   const valueAt = (t: number): number | null => {
@@ -59,6 +71,9 @@ export function SentenceBar({ atlas }: { atlas: Atlas }) {
 
       {reading ? (
         <div className="words">
+          <button className="icon" aria-label={playing ? 'Pause' : 'Play the sentence word by word'} onClick={() => setPlaying(!playing)}>
+            <svg viewBox="0 0 16 16" aria-hidden="true">{playing ? <path d="M5.5 3.5v9M10.5 3.5v9" /> : <path d="M5 3.5v9l7.5-4.5z" fill="currentColor" />}</svg>
+          </button>
           <div className="words-line" role="group" aria-label="Words in your sentence">
             {reading.tokens.map((word, t) => {
               const value = valueAt(t);
@@ -68,19 +83,19 @@ export function SentenceBar({ atlas }: { atlas: Atlas }) {
                   aria-pressed={t === token}
                   title={value === null ? undefined : `${signed(value)}σ`}
                   style={value === null ? undefined : { backgroundColor: css(mix(value, palette(dark)), Math.min(0.55, Math.abs(value) * 0.14)) }}
-                  onClick={() => setToken(t)}
+                  onClick={() => { setPlaying(false); setToken(t); }}
                 >
                   {word.replace(/\n/g, '↵') || '·'}
                 </button>
               );
             })}
           </div>
-          <span className="words-note">{subject ? `Coloured by ${subject}` : 'Pick a word to see the map at that point'}</span>
+          <span className="words-note">{subject ? `Coloured by ${subject}` : 'Pick a word to stop there'}</span>
           <button className="quiet" onClick={() => { clear(); setText(''); }}>Clear</button>
         </div>
       ) : (
         <div className={needsModel ? 'ideas long' : 'ideas'}>
-          <span>{needsModel ? 'Running needs the model itself, a one-time 353 MB download. Try' : 'Try'}</span>
+          <span>{needsModel && isExample ? 'Running needs the model itself, a one-time 328 MB download. Try' : 'Try'}</span>
           {IDEAS.map((idea) => (
             <button key={idea} onClick={() => {
               setText(idea);
