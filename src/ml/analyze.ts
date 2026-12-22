@@ -1,6 +1,6 @@
 import { FEATURES, PROBES } from '../probes';
 import type { Atlas, ModelSpec, Probe } from '../types';
-import type { RuntimeWeights } from './model';
+import { clusterProfiles, describeClusters } from './cluster';
 
 /** The two matched sentences that test one concept, as columns of the response matrix. */
 export interface ProbePair {
@@ -52,23 +52,8 @@ export function toResponses(activations: Float32Array, neurons: number, probes: 
   return out;
 }
 
-/** Length of the vector each neuron writes into the residual stream. */
-export function outputNorms(weights: RuntimeWeights, spec: ModelSpec): Float32Array {
-  const { layerCount, intermediateSize, hiddenSize } = spec;
-  const norms = new Float32Array(layerCount * intermediateSize);
-  for (let layer = 0; layer < layerCount; layer++) {
-    const down = weights.layers[layer].downWeight;
-    for (let unit = 0; unit < intermediateSize; unit++) {
-      let sum = 0;
-      for (let d = 0; d < hiddenSize; d++) sum += down[unit * hiddenSize + d] ** 2;
-      norms[layer * intermediateSize + unit] = Math.sqrt(sum);
-    }
-  }
-  return norms;
-}
-
 function percentileRanks(values: Float32Array): Float32Array {
-  const order = Array.from(values.keys()).sort((a, b) => values[a] - values[b]);
+  const order = new Uint32Array(values.length).map((_, i) => i).sort((a, b) => values[a] - values[b]);
   const ranks = new Float32Array(values.length);
   order.forEach((index, rank) => { ranks[index] = rank / Math.max(1, values.length - 1); });
   return ranks;
@@ -82,6 +67,9 @@ export function buildAtlas(input: {
   model: ModelSpec;
   responses: Float32Array;
   norms: Float32Array;
+  contributions: Float32Array;
+  /** Known groups, when loading a saved atlas. */
+  cluster?: Uint8Array;
   baseline: Baseline;
   backend: Atlas['backend'];
   warnings?: string[];
@@ -114,6 +102,11 @@ export function buildAtlas(input: {
       pair.concept !== best || (responses[row + pair.withConcept] - responses[row + pair.without]) * Math.sign(score[n]) >= CLEAR_GAP) ? 1 : 0;
   }
 
+  const grouped = input.cluster
+    ? { assignment: input.cluster, count: input.cluster.reduce((most, k) => Math.max(most, k), 0) + 1 }
+    : clusterProfiles(scores, neurons, concepts);
+  const clusters = describeClusters(grouped.assignment, grouped.count, scores, FEATURES);
+
   return {
     model,
     neuronCount: neurons,
@@ -125,6 +118,9 @@ export function buildAtlas(input: {
     concept,
     score,
     consistent,
+    contributions: input.contributions,
+    cluster: grouped.assignment,
+    clusters,
     norms,
     outputRank: percentileRanks(norms),
     baseline,

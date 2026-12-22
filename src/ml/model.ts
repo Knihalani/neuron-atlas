@@ -1,185 +1,264 @@
-import type { ModelSpec, TensorData } from '../types';
+import type { ModelSpec } from '../types';
+import { toFloat32, type Checkpoint, type RawTensor } from './checkpoint';
 
-export interface RuntimeWeights {
-  embeddings: Float32Array;
-  positions?: Float32Array;
-  finalNormWeight: Float32Array;
-  finalNormBias?: Float32Array;
-  unembedding?: Float32Array;
+/** A weight matrix left in the bytes it was stored in; engines decode it as they multiply. */
+export interface Matrix {
+  dtype: 'F32' | 'F16' | 'BF16';
+  bytes: Uint8Array;
+  inputs: number;
+  outputs: number;
+  /** Which axis is contiguous: PyTorch Linear stores each output's row, GPT-2 each input's. */
+  order: 'output-rows' | 'input-rows';
+  bias?: Float32Array;
+}
+
+export interface Norm { weight: Float32Array; bias?: Float32Array }
+
+export interface LayerWeights {
+  norm1: Norm;
+  norm2: Norm;
+  qkv: Matrix;
+  attentionOut: Matrix;
+  /** Produces the MLP hidden layer. For gated MLPs, the gates followed by the values. */
+  up: Matrix;
+  /** Each neuron's write into the residual stream. */
+  down: Matrix;
+}
+
+export interface Weights {
+  embeddings: RawTensor;
+  positions?: RawTensor;
+  finalNorm: Norm;
+  /** Name of the output matrix, fetched only when tokens are asked for. Tied models reuse the embeddings. */
+  unembedding: string;
+  tied: boolean;
   layers: LayerWeights[];
 }
 
-export interface LayerWeights {
-  ln1Weight: Float32Array;
-  ln1Bias?: Float32Array;
-  ln2Weight: Float32Array;
-  ln2Bias?: Float32Array;
-  qkvWeight: Float32Array;
-  qkvBias?: Float32Array;
-  attnOutWeight: Float32Array;
-  attnOutBias?: Float32Array;
-  fcWeight: Float32Array;
-  fcBias?: Float32Array;
-  downWeight: Float32Array;
-  downBias?: Float32Array;
-}
+type Config = Record<string, unknown>;
 
-function required(tensors: Map<string, TensorData>, name: string): TensorData {
-  const tensor = tensors.get(name);
-  if (!tensor) throw new Error(`Missing weight ${name}`);
-  return tensor;
-}
-
-function optional(tensors: Map<string, TensorData>, name: string): TensorData | undefined {
-  return tensors.get(name);
-}
-
-function transpose2d(tensor: TensorData): Float32Array {
-  if (tensor.shape.length !== 2) throw new Error(`Expected rank-2 tensor, got [${tensor.shape}]`);
-  const [rows, cols] = tensor.shape;
-  const out = new Float32Array(rows * cols);
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) out[c * rows + r] = tensor.data[r * cols + c];
-  }
-  return out;
-}
-
-function asInOut(tensor: TensorData, inputSize: number, outputSize: number, transposed: boolean): Float32Array {
-  const [a, b] = tensor.shape;
-  if (!transposed) {
-    if (a !== inputSize || b !== outputSize) {
-      throw new Error(`Expected weight shape [${inputSize}, ${outputSize}], got [${a}, ${b}]`);
-    }
-    return tensor.data;
-  }
-  if (a !== outputSize || b !== inputSize) {
-    throw new Error(`Expected linear weight shape [${outputSize}, ${inputSize}], got [${a}, ${b}]`);
-  }
-  return transpose2d(tensor);
-}
-
-function configNumber(config: Record<string, unknown>, keys: string[], fallback?: number): number {
+function num(config: Config, keys: string[], fallback?: number): number {
   for (const key of keys) {
     const value = config[key];
     if (typeof value === 'number' && Number.isFinite(value)) return value;
   }
   if (fallback !== undefined) return fallback;
-  throw new Error(`Missing numeric config field ${keys.join('/')}`);
+  throw new Error(`The model’s config.json has no ${keys[0]}`);
 }
 
-export function detectArchitecture(config: Record<string, unknown>): 'gpt2' | 'gpt-neox' {
-  const modelType = String(config.model_type ?? '').toLowerCase();
-  if (modelType === 'gpt2') return 'gpt2';
-  if (modelType === 'gpt_neox' || modelType === 'gpt-neox' || modelType === 'gptneox') return 'gpt-neox';
-  throw new Error(`Unsupported model_type "${modelType || 'unknown'}". Neuron Atlas currently runs GPT-2 and GPT-NeoX decoder models.`);
+const ACTIVATIONS: Record<string, ModelSpec['activation']> = {
+  gelu: 'gelu', gelu_new: 'gelu-new', gelu_fast: 'gelu-new', gelu_pytorch_tanh: 'gelu-new', relu: 'relu', silu: 'silu', swish: 'silu',
+};
+
+export const SUPPORTED = 'GPT-2, GPT-NeoX (Pythia), GPT-Neo (TinyStories), OPT, Llama (SmolLM), Mistral and Qwen2';
+
+interface Names { norm1: string; norm2: string; qkv: string[]; attentionOut: string; up: string[]; down: string }
+
+/** The three layouts attention projections come in. Offsets are within one row of the combined q, k, v output. */
+function attentionLayout(kind: 'gpt2' | 'neox' | 'separate', heads: number, kvHeads: number, headDim: number): ModelSpec['qkv'] {
+  if (kind === 'neox') return { width: heads * headDim * 3, qStride: headDim * 3, kBase: headDim, vBase: headDim * 2, kvStride: headDim * 3 };
+  const q = heads * headDim;
+  const kv = kvHeads * headDim;
+  return { width: q + 2 * kv, qStride: headDim, kBase: q, vBase: q + kv, kvStride: headDim };
 }
 
-export function modelSpecFromConfig(config: Record<string, unknown>, parameterCount: number, name: string): ModelSpec {
-  const architecture = detectArchitecture(config);
-  if (architecture === 'gpt2') {
-    const hiddenSize = configNumber(config, ['n_embd', 'hidden_size']);
-    const layerCount = configNumber(config, ['n_layer', 'num_hidden_layers']);
-    const headCount = configNumber(config, ['n_head', 'num_attention_heads']);
-    return {
-      architecture,
-      name,
-      parameterCount,
-      hiddenSize,
-      layerCount,
-      headCount,
-      headDim: hiddenSize / headCount,
-      intermediateSize: typeof config.n_inner === 'number' ? config.n_inner : hiddenSize * 4,
-      vocabSize: configNumber(config, ['vocab_size']),
-      maxSequence: configNumber(config, ['n_positions', 'max_position_embeddings'], 1024),
-      activation: config.activation_function === 'gelu' ? 'gelu' : 'gelu-new',
-      layerNormEps: configNumber(config, ['layer_norm_epsilon', 'layer_norm_eps'], 1e-5),
-    };
-  }
-  const hiddenSize = configNumber(config, ['hidden_size']);
-  const layerCount = configNumber(config, ['num_hidden_layers']);
-  const headCount = configNumber(config, ['num_attention_heads']);
-  const headDim = hiddenSize / headCount;
-  const rotaryPct = typeof config.rotary_pct === 'number' ? config.rotary_pct : 0.25;
-  return {
-    architecture,
+export function modelSpecFromConfig(config: Config, parameterCount: number, name: string): ModelSpec {
+  const type = String(config.model_type ?? '').toLowerCase().replace('gptneox', 'gpt_neox');
+  const hiddenSize = num(config, ['hidden_size', 'n_embd']);
+  const headCount = num(config, ['num_attention_heads', 'n_head', 'num_heads']);
+  const wanted = String(config.hidden_act ?? config.activation_function ?? '');
+  const headDim = num(config, ['head_dim'], hiddenSize / headCount);
+  const shared = {
+    architecture: type,
     name,
     parameterCount,
     hiddenSize,
-    layerCount,
+    layerCount: num(config, ['num_hidden_layers', 'n_layer', 'num_layers']),
     headCount,
+    kvHeadCount: headCount,
     headDim,
-    intermediateSize: configNumber(config, ['intermediate_size'], hiddenSize * 4),
-    vocabSize: configNumber(config, ['vocab_size']),
-    maxSequence: configNumber(config, ['max_position_embeddings'], 2048),
-    rotaryDim: Math.floor((typeof config.rotary_dim === 'number' ? config.rotary_dim : rotaryPct * headDim) / 2) * 2,
-    parallelResidual: config.use_parallel_residual !== false,
-    activation: config.hidden_act === 'gelu_new' ? 'gelu-new' : 'gelu',
-    layerNormEps: configNumber(config, ['layer_norm_eps', 'layer_norm_epsilon'], 1e-5),
+    vocabSize: num(config, ['vocab_size']),
+    maxSequence: num(config, ['max_position_embeddings', 'n_positions'], 2048),
+    norm: 'layer' as const,
+    normEps: num(config, ['layer_norm_epsilon', 'layer_norm_eps', 'rms_norm_eps'], 1e-5),
+    gated: false,
+    parallelResidual: false,
+    positionOffset: 0,
+    scaleAttention: true,
   };
-}
+  const activation = (fallback: string) => {
+    const found = ACTIVATIONS[wanted || fallback];
+    if (!found) throw new Error(`This model uses the activation “${wanted}”, which isn’t supported yet`);
+    return found;
+  };
 
-export function arrangeWeights(spec: ModelSpec, tensors: Map<string, TensorData>): RuntimeWeights {
-  if (spec.architecture === 'gpt2') return arrangeGpt2(spec, tensors);
-  return arrangeNeoX(spec, tensors);
-}
-
-function arrangeGpt2(spec: ModelSpec, tensors: Map<string, TensorData>): RuntimeWeights {
-  const prefix = tensors.has('h.0.ln_1.weight') ? '' : tensors.has('transformer.h.0.ln_1.weight') ? 'transformer.' : '';
-  if (!tensors.has(`${prefix}h.0.ln_1.weight`)) throw new Error('Missing GPT-2 layer weights (expected h.0 or transformer.h.0)');
-  const layers: LayerWeights[] = [];
-  for (let i = 0; i < spec.layerCount; i++) {
-    const base = `${prefix}h.${i}`;
-    layers.push({
-      ln1Weight: required(tensors, `${base}.ln_1.weight`).data,
-      ln1Bias: required(tensors, `${base}.ln_1.bias`).data,
-      ln2Weight: required(tensors, `${base}.ln_2.weight`).data,
-      ln2Bias: required(tensors, `${base}.ln_2.bias`).data,
-      qkvWeight: asInOut(required(tensors, `${base}.attn.c_attn.weight`), spec.hiddenSize, spec.hiddenSize * 3, false),
-      qkvBias: required(tensors, `${base}.attn.c_attn.bias`).data,
-      attnOutWeight: asInOut(required(tensors, `${base}.attn.c_proj.weight`), spec.hiddenSize, spec.hiddenSize, false),
-      attnOutBias: required(tensors, `${base}.attn.c_proj.bias`).data,
-      fcWeight: asInOut(required(tensors, `${base}.mlp.c_fc.weight`), spec.hiddenSize, spec.intermediateSize, false),
-      fcBias: required(tensors, `${base}.mlp.c_fc.bias`).data,
-      downWeight: asInOut(required(tensors, `${base}.mlp.c_proj.weight`), spec.intermediateSize, spec.hiddenSize, false),
-      downBias: required(tensors, `${base}.mlp.c_proj.bias`).data,
-    });
+  switch (type) {
+    case 'gpt2':
+      return { ...shared, intermediateSize: num(config, ['n_inner'], hiddenSize * 4), activation: activation('gelu_new'), qkv: attentionLayout('gpt2', headCount, headCount, headDim) };
+    case 'gpt_neox':
+      return {
+        ...shared,
+        intermediateSize: num(config, ['intermediate_size'], hiddenSize * 4),
+        activation: activation('gelu'),
+        parallelResidual: config.use_parallel_residual !== false,
+        rotary: { dims: Math.floor(num(config, ['rotary_pct', 'partial_rotary_factor'], 0.25) * headDim), theta: num(config, ['rotary_emb_base', 'rope_theta'], 10000) },
+        qkv: attentionLayout('neox', headCount, headCount, headDim),
+      };
+    case 'gpt_neo':
+      return {
+        ...shared,
+        intermediateSize: num(config, ['intermediate_size'], hiddenSize * 4),
+        activation: activation('gelu_new'),
+        scaleAttention: false,
+        qkv: attentionLayout('separate', headCount, headCount, headDim),
+      };
+    case 'opt':
+      if (config.do_layer_norm_before === false || num(config, ['word_embed_proj_dim'], hiddenSize) !== hiddenSize) {
+        throw new Error('This OPT variant (such as opt-350m) uses a different layer order and isn’t supported. opt-125m works.');
+      }
+      return { ...shared, intermediateSize: num(config, ['ffn_dim']), activation: activation('relu'), positionOffset: 2, qkv: attentionLayout('separate', headCount, headCount, headDim) };
+    case 'llama': case 'mistral': case 'qwen2': {
+      const kvHeadCount = num(config, ['num_key_value_heads'], headCount);
+      const scaling = config.rope_scaling as { rope_type?: string; type?: string } | null | undefined;
+      const kind = scaling?.rope_type ?? scaling?.type ?? 'default';
+      if (kind !== 'default') throw new Error(`This model stretches its position encoding (“${kind}”), which isn’t supported yet`);
+      return {
+        ...shared,
+        kvHeadCount,
+        intermediateSize: num(config, ['intermediate_size']),
+        activation: activation('silu'),
+        gated: true,
+        norm: 'rms',
+        normEps: num(config, ['rms_norm_eps'], 1e-6),
+        rotary: { dims: headDim, theta: num(config, ['rope_theta'], num((config.rope_parameters ?? {}) as Config, ['rope_theta'], 10000)) },
+        qkv: attentionLayout('separate', headCount, kvHeadCount, headDim),
+      };
+    }
+    default:
+      throw new Error(`“${type || 'Unknown'}” models aren’t supported yet. Neuron Atlas runs ${SUPPORTED}.`);
   }
-  const lmHead = optional(tensors, 'lm_head.weight');
-  const wte = required(tensors, `${prefix}wte.weight`);
+}
+
+function namesFor(spec: ModelSpec, entries: ReadonlyMap<string, unknown>) {
+  const has = (name: string) => entries.has(name);
+  const prefixOf = (probe: string, options: string[]) => {
+    const found = options.find((option) => has(option + probe));
+    if (found === undefined) throw new Error(`These weights don’t match the model’s config.json: ${probe} is missing`);
+    return found;
+  };
+  let layer: (i: number) => Names;
+  let embeddings: string;
+  let positions: string | undefined;
+  let finalNorm: string;
+  let output = 'lm_head.weight';
+  const separate = (base: string) => ['q', 'k', 'v'].map((part) => `${base}.${part}_proj`);
+
+  switch (spec.architecture) {
+    case 'gpt2': {
+      const p = prefixOf('wte.weight', ['', 'transformer.']);
+      [embeddings, positions, finalNorm] = [`${p}wte.weight`, `${p}wpe.weight`, `${p}ln_f`];
+      layer = (i) => { const b = `${p}h.${i}.`; return { norm1: `${b}ln_1`, norm2: `${b}ln_2`, qkv: [`${b}attn.c_attn`], attentionOut: `${b}attn.c_proj`, up: [`${b}mlp.c_fc`], down: `${b}mlp.c_proj` }; };
+      break;
+    }
+    case 'gpt_neox': {
+      const p = prefixOf('embed_in.weight', ['gpt_neox.', '']);
+      [embeddings, finalNorm, output] = [`${p}embed_in.weight`, `${p}final_layer_norm`, 'embed_out.weight'];
+      layer = (i) => { const b = `${p}layers.${i}.`; return { norm1: `${b}input_layernorm`, norm2: `${b}post_attention_layernorm`, qkv: [`${b}attention.query_key_value`], attentionOut: `${b}attention.dense`, up: [`${b}mlp.dense_h_to_4h`], down: `${b}mlp.dense_4h_to_h` }; };
+      break;
+    }
+    case 'gpt_neo': {
+      const p = prefixOf('wte.weight', ['transformer.', '']);
+      [embeddings, positions, finalNorm] = [`${p}wte.weight`, `${p}wpe.weight`, `${p}ln_f`];
+      layer = (i) => { const b = `${p}h.${i}.`; return { norm1: `${b}ln_1`, norm2: `${b}ln_2`, qkv: separate(`${b}attn.attention`), attentionOut: `${b}attn.attention.out_proj`, up: [`${b}mlp.c_fc`], down: `${b}mlp.c_proj` }; };
+      break;
+    }
+    case 'opt': {
+      const p = prefixOf('embed_tokens.weight', ['model.decoder.', 'decoder.', '']);
+      [embeddings, positions, finalNorm] = [`${p}embed_tokens.weight`, `${p}embed_positions.weight`, `${p}final_layer_norm`];
+      layer = (i) => { const b = `${p}layers.${i}.`; return { norm1: `${b}self_attn_layer_norm`, norm2: `${b}final_layer_norm`, qkv: separate(`${b}self_attn`), attentionOut: `${b}self_attn.out_proj`, up: [`${b}fc1`], down: `${b}fc2` }; };
+      break;
+    }
+    default: {
+      const p = prefixOf('embed_tokens.weight', ['model.', '']);
+      [embeddings, finalNorm] = [`${p}embed_tokens.weight`, `${p}norm`];
+      layer = (i) => { const b = `${p}layers.${i}.`; return { norm1: `${b}input_layernorm`, norm2: `${b}post_attention_layernorm`, qkv: separate(`${b}self_attn`), attentionOut: `${b}self_attn.o_proj`, up: [`${b}mlp.gate_proj`, `${b}mlp.up_proj`], down: `${b}mlp.down_proj` }; };
+    }
+  }
+  return { layer, embeddings, positions, finalNorm, unembedding: has(output) ? output : embeddings };
+}
+
+function join(parts: Uint8Array[]): Uint8Array {
+  if (parts.length === 1) return parts[0];
+  const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
+}
+
+/** Downloads only the weights the analysis uses, and describes them without converting anything. */
+export async function loadWeights(spec: ModelSpec, checkpoint: Checkpoint, onProgress?: (received: number, total: number) => void): Promise<Weights> {
+  const { entries } = checkpoint;
+  const names = namesFor(spec, entries);
+  const layers = Array.from({ length: spec.layerCount }, (_, i) => names.layer(i));
+  const wanted = [names.embeddings, `${names.finalNorm}.weight`, `${names.finalNorm}.bias`];
+  if (names.positions) wanted.push(names.positions);
+  for (const layer of layers) {
+    for (const base of [layer.norm1, layer.norm2, ...layer.qkv, layer.attentionOut, ...layer.up, layer.down]) wanted.push(`${base}.weight`, `${base}.bias`);
+  }
+  const raw = await checkpoint.fetch(wanted.filter((name) => !name.endsWith('.bias') || entries.has(name)), onProgress);
+
+  const norm = (base: string): Norm => {
+    const bias = raw.get(`${base}.bias`);
+    return { weight: toFloat32(raw.get(`${base}.weight`)!), bias: bias && toFloat32(bias) };
+  };
+  const matrix = (bases: string[], inputs: number, outputs: number): Matrix => {
+    const parts = bases.map((base) => raw.get(`${base}.weight`)!);
+    const order = spec.architecture === 'gpt2' ? 'input-rows' : 'output-rows';
+    const rows = parts.reduce((sum, part) => sum + part.shape[0], 0);
+    const [found, other] = order === 'output-rows' ? [rows, parts[0].shape[1]] : [parts[0].shape[1], rows];
+    if (found !== outputs || other !== inputs) throw new Error(`${bases[0]} is ${other} × ${found}, but config.json says ${inputs} × ${outputs}`);
+    const native = parts.every((part) => part.dtype === parts[0].dtype) && ['F32', 'F16', 'BF16'].includes(parts[0].dtype);
+    const biases = bases.map((base) => raw.get(`${base}.bias`));
+    let bias: Float32Array | undefined;
+    if (biases.some(Boolean)) {
+      bias = new Float32Array(outputs);
+      let at = 0;
+      biases.forEach((part, i) => {
+        if (part) bias!.set(toFloat32(part), at);
+        at += parts[i].shape[0] === outputs || parts.length > 1 ? parts[i].shape[0] : outputs;
+      });
+    }
+    return {
+      dtype: native ? parts[0].dtype as Matrix['dtype'] : 'F32',
+      bytes: join(native ? parts.map((part) => part.bytes) : parts.map((part) => new Uint8Array(toFloat32(part).buffer))),
+      inputs, outputs, order, bias,
+    };
+  };
+
+  const { hiddenSize, intermediateSize, headCount, headDim } = spec;
   return {
-    embeddings: wte.data,
-    positions: required(tensors, `${prefix}wpe.weight`).data,
-    finalNormWeight: required(tensors, `${prefix}ln_f.weight`).data,
-    finalNormBias: required(tensors, `${prefix}ln_f.bias`).data,
-    unembedding: lmHead?.data ?? wte.data,
-    layers,
+    embeddings: raw.get(names.embeddings)!,
+    positions: names.positions ? raw.get(names.positions) : undefined,
+    finalNorm: norm(names.finalNorm),
+    unembedding: names.unembedding,
+    tied: names.unembedding === names.embeddings,
+    layers: layers.map((layer) => ({
+      norm1: norm(layer.norm1),
+      norm2: norm(layer.norm2),
+      qkv: matrix(layer.qkv, hiddenSize, spec.qkv.width),
+      attentionOut: matrix([layer.attentionOut], headCount * headDim, hiddenSize),
+      up: matrix(layer.up, hiddenSize, intermediateSize * (spec.gated ? 2 : 1)),
+      down: matrix([layer.down], intermediateSize, hiddenSize),
+    })),
   };
 }
 
-function arrangeNeoX(spec: ModelSpec, tensors: Map<string, TensorData>): RuntimeWeights {
-  const layers: LayerWeights[] = [];
-  for (let i = 0; i < spec.layerCount; i++) {
-    const base = `gpt_neox.layers.${i}`;
-    layers.push({
-      ln1Weight: required(tensors, `${base}.input_layernorm.weight`).data,
-      ln1Bias: optional(tensors, `${base}.input_layernorm.bias`)?.data,
-      ln2Weight: required(tensors, `${base}.post_attention_layernorm.weight`).data,
-      ln2Bias: optional(tensors, `${base}.post_attention_layernorm.bias`)?.data,
-      qkvWeight: asInOut(required(tensors, `${base}.attention.query_key_value.weight`), spec.hiddenSize, spec.hiddenSize * 3, true),
-      qkvBias: required(tensors, `${base}.attention.query_key_value.bias`).data,
-      attnOutWeight: asInOut(required(tensors, `${base}.attention.dense.weight`), spec.hiddenSize, spec.hiddenSize, true),
-      attnOutBias: required(tensors, `${base}.attention.dense.bias`).data,
-      fcWeight: asInOut(required(tensors, `${base}.mlp.dense_h_to_4h.weight`), spec.hiddenSize, spec.intermediateSize, true),
-      fcBias: required(tensors, `${base}.mlp.dense_h_to_4h.bias`).data,
-      downWeight: asInOut(required(tensors, `${base}.mlp.dense_4h_to_h.weight`), spec.intermediateSize, spec.hiddenSize, true),
-      downBias: required(tensors, `${base}.mlp.dense_4h_to_h.bias`).data,
-    });
-  }
-  return {
-    embeddings: required(tensors, 'gpt_neox.embed_in.weight').data,
-    finalNormWeight: required(tensors, 'gpt_neox.final_layer_norm.weight').data,
-    finalNormBias: optional(tensors, 'gpt_neox.final_layer_norm.bias')?.data,
-    unembedding: optional(tensors, 'embed_out.weight')?.data,
-    layers,
-  };
+/** One row of a stored table, as numbers. */
+export function tableRow(table: RawTensor, row: number): Float32Array {
+  const width = table.shape[1];
+  const each = table.bytes.length / table.shape[0];
+  return toFloat32({ dtype: table.dtype, shape: [width], bytes: table.bytes.subarray(row * each, (row + 1) * each) });
 }
