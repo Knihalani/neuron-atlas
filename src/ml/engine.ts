@@ -31,7 +31,7 @@ export interface Engine {
   run(batch: Batch, capture: number[], options?: { onLayer?: (layer: number) => void; silence?: Silence }): Promise<Captured>;
 }
 
-function makeBatch(spec: ModelSpec, weights: Weights, sentences: number[][]): Batch {
+export function makeBatch(spec: ModelSpec, weights: Weights, sentences: number[][]): Batch {
   const rows = sentences.reduce((sum, ids) => sum + ids.length, 0);
   // Kernels work in blocks of four rows.
   const hidden = new Float32Array(Math.ceil(rows / 4) * 4 * spec.hiddenSize);

@@ -1,5 +1,4 @@
 import { useMemo, useRef, useState } from 'react';
-import { FAMILIES } from '../colors';
 import { fromInput } from '../files';
 import { neuronName, parseNeuron, useAtlas, type Place } from '../store';
 import type { Atlas, ModelSource } from '../types';
@@ -11,9 +10,7 @@ export function Header({ atlas }: { atlas: Atlas | null }) {
   return (
     <header className="top">
       <button className="brand" onClick={() => { go({}); window.dispatchEvent(new Event('atlas:recentre')); }}>
-        <svg viewBox="0 0 20 20" aria-hidden="true">
-          <circle cx="7" cy="7.5" r="4.6" fill="#ff7d5c" /><circle cx="14.6" cy="5.4" r="3" fill="#ffc744" /><circle cx="13.6" cy="13.6" r="4.2" fill="#79a8ff" /><circle cx="5.6" cy="15.6" r="2.4" fill="#4fd6a8" />
-        </svg>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6.5 10 3l7 3.5L10 10zM3 10.2l7 3.5 7-3.5M3 13.8l7 3.5 7-3.5" /></svg>
         Neuron Atlas
       </button>
       {atlas && <ModelMenu atlas={atlas} />}
@@ -107,10 +104,10 @@ function Find({ atlas }: { atlas: Atlas }) {
     const neuron = parseNeuron(atlas, query);
     if (neuron !== null) {
       const group = atlas.groups[atlas.group[neuron]];
-      return [{ key: 'n', title: `Neuron ${neuronName(atlas, neuron)}`, note: group.label, hex: FAMILIES[group.family].hex, place: { neuron } as Partial<Place> }];
+      return [{ key: 'n', title: `Neuron ${neuronName(atlas, neuron)}`, note: group.label, place: { neuron } as Partial<Place> }];
     }
-    const groups = atlas.groups.map((item) => ({ key: `g${item.id}`, title: item.label, note: `${item.size.toLocaleString('en-US')} neurons`, hex: FAMILIES[item.family].hex, place: { group: item.id } as Partial<Place> }));
-    const concepts = atlas.concepts.map((concept, index) => ({ key: concept.id, title: concept.label, note: 'Trait', hex: '#fff', place: { trait: index } as Partial<Place> }));
+    const groups = atlas.groups.map((item) => ({ key: `g${item.id}`, title: item.label, note: `${item.size.toLocaleString('en-US')} neurons`, place: { group: item.id } as Partial<Place> }));
+    const concepts = atlas.concepts.map((concept, index) => ({ key: concept.id, title: concept.label, note: 'Trait', place: { trait: index } as Partial<Place> }));
     return [...groups, ...concepts]
       .filter((item) => `${item.title} ${item.note}`.toLowerCase().includes(query))
       .sort((a, b) => Number(b.title.toLowerCase().includes(query)) - Number(a.title.toLowerCase().includes(query)))
@@ -160,7 +157,7 @@ function Find({ atlas }: { atlas: Atlas }) {
               aria-selected={i === active}
               onPointerMove={() => setActive(i)}
               onPointerDown={(event) => { event.preventDefault(); choose(i); }}
-            ><i style={{ background: result.hex }} />{result.title}<span>{result.note}</span></li>
+            >{result.title}<span>{result.note}</span></li>
           ))}
           {!results.length && <li className="none">Nothing matches. Layers run 0 to {atlas.model.layerCount - 1}, neurons 0 to {(atlas.model.intermediateSize - 1).toLocaleString('en-US')}.</li>}
         </ul>
