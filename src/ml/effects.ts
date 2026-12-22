@@ -100,7 +100,7 @@ function largest(values: Float32Array, limit: number, allow: (index: number) => 
 /** Tokenizers number common words first. Past these come fragments and strings the model barely trained on. */
 const COMMON_TOKENS = 20000;
 
-interface Tables { room: ReturnType<typeof openKernels>; writes: number; reads: number; words: number; wordCount: number; ask: number; answer: number }
+interface Tables { room: ReturnType<typeof openKernels>; writes: number; reads: number; words: number; wordCount: number; ask: number; answer: number; writeNorms: Float32Array; meanWord: Float32Array }
 
 /**
  * Answers "what does this neuron do to the rest of the model" straight from the
@@ -130,7 +130,8 @@ export class Explainer {
     const all = new Float32Array(room.memory.buffer);
 
     // One unit-length row per neuron: what it adds to the running vector, and what it looks for there.
-    const fill = (to: number, m: Matrix, byNeuron: boolean, scale?: Float32Array) => {
+    const writeNorms = new Float32Array(neurons);
+    const fill = (to: number, m: Matrix, byNeuron: boolean, scale?: Float32Array, norms?: Float32Array) => {
       const data = values(m);
       const wide = byNeuron ? dim : data.length / dim;
       for (let n = 0; n < inter; n++) {
@@ -141,17 +142,20 @@ export class Explainer {
           square += row[d] ** 2;
         }
         const length = Math.sqrt(square) || 1;
+        if (norms) norms[n] = Math.sqrt(square);
         for (let d = 0; d < dim; d++) row[d] /= length;
       }
     };
     this.weights.layers.forEach((layer, l) => {
       const at = l * inter * dim * 4;
-      fill(writes + at, layer.down, layer.down.order === 'input-rows');
+      fill(writes + at, layer.down, layer.down.order === 'input-rows', undefined, writeNorms.subarray(l * inter, (l + 1) * inter));
       // In gated MLPs the gates come first, and they decide whether the neuron fires.
       fill(reads + at, layer.up, layer.up.order === 'output-rows', layer.norm2.weight);
     });
     all.set(toFloat32({ dtype: table.dtype, shape: [wordCount * dim], bytes: table.bytes.subarray(0, (table.bytes.length / table.shape[0]) * wordCount) }), words / 4);
-    return { room, writes, reads, words, wordCount, ask, answer };
+    const meanWord = new Float32Array(dim);
+    for (let w = 0; w < wordCount; w++) for (let d = 0; d < dim; d++) meanWord[d] += all[words / 4 + w * dim + d] / wordCount;
+    return { room, writes, reads, words, wordCount, ask, answer, writeNorms, meanWord };
   }
 
   async explain(neurons: number[], limit = 6): Promise<Explanation[]> {
@@ -189,6 +193,46 @@ export class Explainer {
     return out;
   }
 
+  /**
+   * The direction in the final stream that raises a word's score over the average
+   * word's, with the final norm's rescaling at this state held fixed. A state's dot
+   * product with it is that score, so anything added to the stream has an exact share.
+   */
+  async towards(word: number, state: Float32Array): Promise<Float32Array> {
+    const t = await (this.tables ??= this.prepare());
+    const dim = this.spec.hiddenSize;
+    const all = new Float32Array(t.room.memory.buffer);
+    const { weight } = this.weights.finalNorm;
+    const { scale } = this.settle(state);
+    const direction = Float32Array.from({ length: dim }, (_, d) => (all[t.words / 4 + word * dim + d] - t.meanWord[d]) * weight[d] * scale);
+    if (this.spec.norm !== 'rms') {
+      // Subtracting the state's mean is the same as subtracting the direction's.
+      const mean = direction.reduce((a, b) => a + b, 0) / dim;
+      for (let d = 0; d < dim; d++) direction[d] -= mean;
+    }
+    return direction;
+  }
+
+  /** How far one unit of each neuron's activation moves the stream along each direction: directions × neurons. */
+  async writesAlong(directions: Float32Array[], visit: (index: number, along: Float32Array) => void): Promise<void> {
+    const t = await (this.tables ??= this.prepare());
+    const dim = this.spec.hiddenSize;
+    const count = this.spec.layerCount * this.spec.intermediateSize;
+    const all = new Float32Array(t.room.memory.buffer);
+    for (let first = 0; first < directions.length; first += BATCH) {
+      const group = directions.slice(first, first + BATCH);
+      group.forEach((direction, i) => all.set(direction, t.ask / 4 + i * dim));
+      t.room.kernels.matmul(t.ask, t.writes, 0, t.answer, group.length, dim, count);
+      group.forEach((_, i) => visit(first + i, all.slice(t.answer / 4 + i * count, t.answer / 4 + (i + 1) * count).map((value, n) => value * t.writeNorms[n])));
+    }
+  }
+
+  private settle(state: Float32Array) {
+    const dim = this.spec.hiddenSize;
+    const mean = this.spec.norm === 'rms' ? 0 : state.reduce((a, b) => a + b, 0) / dim;
+    return { mean, scale: 1 / Math.sqrt(state.reduce((a, b) => a + (b - mean) ** 2, 0) / dim + this.spec.normEps) };
+  }
+
   /** The model's full next-word probabilities, one row at a time, from its final states. */
   async guess(hidden: Float32Array, visit: (row: number, chances: Float32Array) => void): Promise<void> {
     const t = await (this.tables ??= this.prepare());
@@ -200,8 +244,7 @@ export class Explainer {
       const count = Math.min(BATCH, rows - first);
       for (let r = 0; r < count; r++) {
         const x = hidden.subarray((first + r) * dim, (first + r + 1) * dim);
-        const mean = this.spec.norm === 'rms' ? 0 : x.reduce((a, b) => a + b, 0) / dim;
-        const scale = 1 / Math.sqrt(x.reduce((a, b) => a + (b - mean) ** 2, 0) / dim + this.spec.normEps);
+        const { mean, scale } = this.settle(x);
         for (let d = 0; d < dim; d++) all[t.ask / 4 + r * dim + d] = (x[d] - mean) * scale * weight[d] + (bias?.[d] ?? 0);
       }
       t.room.kernels.matmul(t.ask, t.words, 0, t.answer, count, dim, t.wordCount);

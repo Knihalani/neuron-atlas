@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { PATTERNS, SHORT, TEXTS, tokenViews } from '../src/corpus';
+import { PATTERNS, TEXTS, tokenViews } from '../src/corpus';
 import { findTriggers, hottest, makeGroups, probePairs, TOPS } from '../src/ml/analyze';
-import { decodeNotes, decodeSnapshot, encodeNotes, encodeSnapshot } from '../src/ml/snapshot';
+import { decodeNotes, decodeSnapshot, decodeTraces, encodeNotes, encodeSnapshot, encodeTraces } from '../src/ml/snapshot';
 import { FEATURES, PROBES } from '../src/probes';
 import { frame, project, projectionMatrix, viewMatrix, type Vec3 } from '../src/space/camera';
-import { layOut } from '../src/space/layout';
-import { MAX_GROUPS } from '../src/space/renderer';
-import { hashToPlace, neuronName, parseNeuron, placeToHash, storedReading, topTokens } from '../src/store';
+import { cell, layOut, tile, under } from '../src/space/layout';
+import { hashToPlace, neuronName, parseNeuron, placeToHash, topTokens } from '../src/store';
 import type { ModelSpec } from '../src/types';
 
 // Every trait is tested by the same number of complete pairs.
@@ -34,8 +33,6 @@ import type { ModelSpec } from '../src/types';
   assert.deepEqual(seen(text, tokens, 'comma'), [',']);
   assert.deepEqual(seen(text, tokens, 'stop'), ['.']);
   assert.equal(new Set(PATTERNS.map((pattern) => pattern.id)).size, PATTERNS.length);
-  assert.ok(PATTERNS.length < MAX_GROUPS);
-  Object.keys(SHORT).forEach((id) => assert.ok(PATTERNS.some((pattern) => pattern.id === id), id));
 }
 
 const load = async (path: string) => {
@@ -78,7 +75,6 @@ const size = atlas.model.intermediateSize;
 {
   assert.equal(atlas.neuronCount, 18432);
   assert.equal(atlas.groups.reduce((sum, group) => sum + group.size, 0), atlas.neuronCount);
-  assert.equal(atlas.guesses!.length, atlas.tokens.length);
   assert.equal(atlas.groups.at(-1)!.family, 'unclear');
   for (const group of atlas.groups) {
     assert.equal(group.size, atlas.group.reduce((sum, g) => sum + Number(g === group.id), 0));
@@ -91,19 +87,31 @@ const size = atlas.model.intermediateSize;
   const again = decodeSnapshot(encodeSnapshot(atlas).buffer as ArrayBuffer);
   assert.deepEqual(again.group, atlas.group);
   assert.deepEqual(again.tops, atlas.tops);
-  assert.deepEqual(again.guesses, atlas.guesses);
   assert.deepEqual(again.groups.map((group) => group.effect), atlas.groups.map((group) => group.effect));
   again.groups.forEach((group, g) => group.heat.forEach((value, t) => assert.ok(Math.abs(value - atlas.groups[g].heat[t]) < 1e-5)));
 }
 
-// Reading a stored sentence lights the right group at the right word.
+// The bundled runs are whole, add up, and survive a round trip.
 {
-  const reading = storedReading(atlas, TEXTS.findIndex((text) => text.startsWith('Add 3 cups')));
-  const numbers = atlas.groups.findIndex((group) => group.pattern === 'number');
-  const at = reading.tokens.indexOf(' 150');
-  assert.ok(reading.levels[numbers][at] > 0.6);
-  assert.ok(reading.levels[numbers][reading.tokens.indexOf(' cups')] < 0.3);
-  assert.equal(reading.guesses.length, reading.tokens.length);
+  const traces = decodeTraces(await load('public/example-traces.bin'));
+  assert.ok(traces.length > 4);
+  const { layerCount: L, hiddenSize, headCount } = atlas.model;
+  for (const trace of traces) {
+    const T = trace.tokens.length;
+    assert.equal(trace.activations.length, T * atlas.neuronCount);
+    assert.equal(trace.stream.length, (L + 1) * T * hiddenSize);
+    assert.equal(trace.attention.length, L * headCount * T * T);
+    for (let t = 0; t < T; t++) {
+      let sum = trace.startPush[t];
+      for (let l = 0; l < L; l++) sum += trace.attentionPush[t * L + l] + trace.neuronsPush[t * L + l];
+      assert.ok(Math.abs(sum - trace.score[t]) < 1e-3, `${trace.text} at ${t}`);
+    }
+  }
+  const [again] = decodeTraces(encodeTraces([traces[0]]).buffer as ArrayBuffer);
+  assert.deepEqual(again.movers, traces[0].movers);
+  assert.deepEqual(again.attention, traces[0].attention);
+  assert.deepEqual(again.guesses, traces[0].guesses);
+  again.activations.forEach((value, i) => assert.ok(Math.abs(value - traces[0].activations[i]) < 1e-3));
 }
 
 // Places survive the trip through the URL, use only plain characters, and nonsense is ignored.
@@ -112,37 +120,31 @@ const size = atlas.model.intermediateSize;
   assert.equal(neuronName(atlas, neuron), 'L3.1182');
   for (const text of ['3.1182', 'L3.1182', 'l3 1182', 'layer 3 neuron 1182', '3/1182', 'l3-1182']) assert.equal(parseNeuron(atlas, text), neuron, text);
   for (const text of ['9.1', '0.99999', 'code', '']) assert.equal(parseNeuron(atlas, text), null, text);
-  const nowhere = { group: null, neuron: null, trait: null };
-  for (const place of [{ ...nowhere, group: atlas.group[neuron], neuron }, { ...nowhere, group: 2 }, { ...nowhere, trait: 4 }, nowhere]) {
+  const nowhere = { group: null, neuron: null, trait: null, head: null, layer: null };
+  for (const place of [{ ...nowhere, neuron }, { ...nowhere, head: 27 }, { ...nowhere, layer: 5 }, { ...nowhere, group: 2 }, { ...nowhere, trait: 4 }, nowhere]) {
     const hash = placeToHash(atlas, place);
     assert.match(hash, /^(#[a-z0-9-]+)?$/);
     assert.deepEqual(hashToPlace(atlas, hash), place);
   }
-  for (const hash of ['#nope', '#l99-1', '#trait-nope', '#%']) assert.deepEqual(hashToPlace(atlas, hash), nowhere);
+  for (const hash of ['#nope', '#l99-1', '#l2-h12', '#layer-6', '#trait-nope', '#%']) assert.deepEqual(hashToPlace(atlas, hash), nowhere);
   assert.ok(topTokens(atlas, neuron).every((t) => t < atlas.tokens.length));
 }
 
-// 3D: clusters keep apart, balls stay inside their radius, and opened beads do not touch.
-{
-  const space = layOut(atlas);
-  const dust = atlas.groups.length - 1;
-  for (let i = 0; i < dust; i++) {
-    for (let j = i + 1; j < dust; j++) {
-      const gap = Math.hypot(...[0, 1, 2].map((a) => space.centers[i * 3 + a] - space.centers[j * 3 + a]));
-      assert.ok(gap > space.radius[i] + space.radius[j], `${atlas.groups[i].label} touches ${atlas.groups[j].label}`);
-    }
-    for (const n of space.members[i]) assert.ok(Math.hypot(...space.ball.subarray(n * 3, n * 3 + 3)) <= space.radius[i]);
+// 3D: every neuron, head and stream number has its own place, and pointing there finds it again.
+for (const model of [atlas.model, { layerCount: 30, headCount: 9, hiddenSize: 576, intermediateSize: 1536 }, { layerCount: 1, headCount: 1, hiddenSize: 7, intermediateSize: 13 }]) {
+  const space = layOut(model as ModelSpec);
+  const last = model.layerCount;
+  for (let n = 0; n < model.intermediateSize; n++) assert.deepEqual(under(space, last, ...cell(space, space.neurons, n)), { neuron: (last - 1) * model.intermediateSize + n });
+  for (let d = 0; d < model.hiddenSize; d++) assert.deepEqual(under(space, 0, ...cell(space, space.stream, d)), { stream: 0 });
+  for (let h = 0; h < model.headCount; h++) {
+    const [x, z] = tile(space, h);
+    assert.deepEqual(under(space, 1, x + space.attention.tile / 2, z + space.attention.tile / 2), { head: h });
   }
-  const some = space.members[4];
-  for (let a = 0; a < some.length; a++) {
-    for (let b = a + 1; b < some.length; b++) {
-      const far = Math.hypot(...[0, 1, 2].map((k) => space.disc[some[a] * 3 + k] - space.disc[some[b] * 3 + k]));
-      assert.ok(far > 1.7 * space.bead, `${some[a]} touches ${some[b]}`);
-    }
-  }
-  // Layers run left to right.
-  assert.ok(space.layerX[4].every((x, l, all) => !l || x > all[l - 1]));
+  assert.equal(under(space, 1, space.right + 1, 0), null);
+}
 
+// The camera fits what it is asked to show into the free part of the screen.
+{
   const balls = [[-9, -5, -5], [-9, 5, 5], [9, -5, 5], [9, 5, -5], [2, 1, 9]].map((at) => ({ at: at as Vec3, radius: 1 }));
   for (const [width, height, insets] of [[1200, 700, { left: 10, right: 380, top: 70, bottom: 90 }], [390, 800, { left: 10, right: 10, top: 60, bottom: 420 }]] as const) {
     const pose = frame(-0.6, 0.3, balls, width, height, insets);

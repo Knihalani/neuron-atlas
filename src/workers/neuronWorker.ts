@@ -1,11 +1,12 @@
 /// <reference lib="webworker" />
-import { analyzeModel, measureEffect, readSentence, type Lab, type Mapped } from '../ml/analyzeModel';
+import { analyzeModel, measureEffect, type Lab, type Mapped } from '../ml/analyzeModel';
 import { cleanRelativePath, openRepo, openUpload, type Checkpoint } from '../ml/checkpoint';
 import { CpuEngine } from '../ml/cpuEngine';
 import { Explainer } from '../ml/effects';
 import { MAX_TOKENS, runSentences, type Engine } from '../ml/engine';
 import { GpuEngine } from '../ml/gpuEngine';
 import { loadWeights, modelSpecFromConfig } from '../ml/model';
+import { traceSentence } from '../ml/trace';
 import { openTokenizer } from '../ml/tokenizer';
 import type { ModelSource, WorkerInMessage, WorkerOutMessage } from '../types';
 
@@ -99,8 +100,8 @@ async function load(source: ModelSource, known?: Mapped) {
 
 async function read(id: number, text: string, off: number | null) {
   if (!session) throw new Error('The model is not loaded yet.');
-  const reading = await readSentence(session.lab, session.atlas, text, off);
-  post({ type: 'reading', id, reading }, [reading.responses!.buffer]);
+  const trace = await traceSentence(session.lab, session.atlas, text, off);
+  post({ type: 'trace', id, trace }, [trace.activations.buffer, trace.stream.buffer, trace.attention.buffer]);
 }
 
 // One job at a time, in order.

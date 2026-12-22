@@ -1,7 +1,7 @@
 import { TEXTS } from '../corpus';
 import { FEATURES, PROBES } from '../probes';
-import type { Atlas, CorpusToken, Effect, Guess, ModelSpec, Reading } from '../types';
-import { findTriggers, firing, hottest, makeGroups, NO_TOKEN, peak, percentileRanks, probePairs, TOPS } from './analyze';
+import type { Atlas, CorpusToken, Effect, Guess, ModelSpec } from '../types';
+import { findTriggers, hottest, makeGroups, NO_TOKEN, percentileRanks, probePairs, TOPS } from './analyze';
 import { Explainer, measureContributions } from './effects';
 import { runSentences, type Engine, type Silence } from './engine';
 import type { Weights } from './model';
@@ -56,17 +56,6 @@ export async function analyzeModel(lab: Lab, options: { warnings?: string[]; onP
     model: spec, neuronCount: neurons, sentences: TEXTS, tokens, groups, group, match, tops, concepts: FEATURES, contributions,
     outputRank: percentileRanks(norms), baseline, backend: engine.backend, warnings: options.warnings ?? [],
   };
-}
-
-/** The model's guesses after every token of the test text, so the bundled example can be read without its weights. */
-export async function corpusGuesses({ spec, weights, engine, codec, explainer, maxTokens }: Lab): Promise<Guess[][]> {
-  const out: Guess[][] = [];
-  for (const text of TEXTS) {
-    const { ids, lead } = codec.encode(text, maxTokens);
-    const { hidden } = await runSentences(spec, weights, engine, [ids], { everyToken: true });
-    await explainer.guess(hidden.subarray(lead * spec.hiddenSize), (_, p) => { out.push(explainer.top(p, 3).map(({ word, p: chance }) => ({ word, p: chance }))); });
-  }
-  return out;
 }
 
 export type Mapped = Pick<Atlas, 'baseline' | 'group' | 'tokens' | 'groups' | 'tops'>;
@@ -133,40 +122,4 @@ export async function measureEffect(lab: Lab, atlas: Mapped, target: { group: nu
     return { at, before: show(normal[i]), after: show(off[i]), moved: moved(normal[i], off[i]) };
   }).sort((a, b) => b.moved - a.moved).map(({ at, before, after }) => ({ at, before, after }));
   return { shift: average(off), control: average(random), helps: explainer.best(lost, 6), holds: explainer.best(lost.map((x) => -x), 6), cases };
-}
-
-/** Runs any sentence, and again with a group switched off if asked. Every token counts only the words up to it. */
-export async function readSentence(lab: Lab, atlas: Mapped, text: string, off: number | null): Promise<Reading> {
-  const { spec, weights, engine, codec, explainer } = lab;
-  const { ids, lead } = codec.encode(text, lab.maxTokens);
-  if (ids.length <= lead) throw new Error('Type at least one word.');
-  const neurons = spec.layerCount * spec.intermediateSize;
-  const { baseline } = atlas;
-  const guesses = async (hidden: Float32Array) => {
-    const out: Guess[][] = [];
-    await explainer.guess(hidden.subarray(lead * spec.hiddenSize), (r, p) => { out[r] = explainer.top(p).map(({ word, p: chance }) => ({ word, p: chance })); });
-    return out;
-  };
-  const normal = await runSentences(spec, weights, engine, [ids], { everyToken: true });
-  const responses = normal.activations.slice(lead * neurons);
-  for (let i = 0; i < responses.length; i++) {
-    const n = i % neurons;
-    responses[i] = (firing(spec, responses[i]) - baseline.mean[n]) / baseline.sd[n];
-  }
-  const tokens = ids.slice(lead).map(codec.text);
-  const levels = atlas.groups.map(() => new Float32Array(tokens.length));
-  tokens.forEach((_, t) => {
-    for (let n = 0; n < neurons; n++) levels[atlas.group[n]][t] += Math.min(8, responses[t * neurons + n]);
-  });
-  levels.forEach((row, g) => {
-    const most = peak(atlas.groups[g].heat) * atlas.groups[g].size;
-    row.forEach((sum, t) => { row[t] = sum / most; });
-  });
-  let without: Reading['without'] = null;
-  if (off !== null) {
-    const mask = atlas.group.map((k) => (k === off ? 1 : 0));
-    const changed = await runSentences(spec, weights, engine, [ids], { everyToken: true, silence: { mask, value: baseline.rest } });
-    without = { group: off, guesses: await guesses(changed.hidden) };
-  }
-  return { text, tokens, levels, responses, guesses: await guesses(normal.hidden), without };
 }

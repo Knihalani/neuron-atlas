@@ -75,15 +75,6 @@ export interface Pattern {
   test: (t: TokenView) => boolean;
 }
 
-/** Names short enough to sit on a cluster. */
-export const SHORT: Record<string, string> = {
-  brackets: 'Code symbols', stop: 'Sentence ends', quote: 'Speech', amount: 'Amounts', time: 'Time', people: 'Names', capital: 'Capitals',
-  the: 'the, a, an', preposition: 'of, in, to', and: 'and, or, but', pronoun: 'he, she, they', possessive: 'my, his, their', be: 'is, was, has',
-  question: 'who, what, why', negation: 'not, never', reason: 'because, so, if', past: 'Past tense', ing: '-ing', plural: 'Plurals', fragment: 'Word pieces',
-  adverb: '-ly', noun: 'Nouns after “the”', verbto: 'Verbs after “to”', formal: 'Official language', technical: 'Science, tech', negative: 'Bad news',
-  positive: 'Good news', hedge: 'maybe, might', opening: 'Text openings', code: 'Code',
-};
-
 const list = (words: string) => new Set(words.split(' '));
 const bare = (word: string) => word.toLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
 const isWordIn = (words: string) => {

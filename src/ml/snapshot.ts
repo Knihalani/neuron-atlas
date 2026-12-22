@@ -1,6 +1,6 @@
 import { TEXTS } from '../corpus';
 import { FEATURES } from '../probes';
-import type { Atlas, Explanation, Group, Guess, ModelSpec } from '../types';
+import type { Atlas, Explanation, Group, Guess, ModelSpec, Trace } from '../types';
 import { TOPS } from './analyze';
 
 /**
@@ -17,7 +17,6 @@ interface Header {
   tokens: string[];
   sentences: number[];
   groups: Array<Omit<Group, 'heat' | 'id'>>;
-  guesses: Array<Array<[string, number]>>;
   /** What 127 stands for, per concept and per group. */
   shares: number[];
   heats: number[];
@@ -46,7 +45,6 @@ export function encodeSnapshot(atlas: Atlas): Uint8Array {
         cases: effect.cases.map((item) => ({ at: item.at, before: roundGuesses(item.before), after: roundGuesses(item.after) })),
       },
     })),
-    guesses: (atlas.guesses ?? []).map((list) => list.map(({ word, p }) => [word, round(p)])),
     shares: atlas.concepts.map((_, c) => largest(n, (i) => atlas.contributions[i * width + c])),
     heats: atlas.groups.map((group) => largest(group.heat.length, (i) => group.heat[i])),
   };
@@ -97,7 +95,6 @@ export function decodeSnapshot(buffer: ArrayBuffer): Atlas {
     groups: header.groups.map((item, id) => ({
       ...item, id, heat: Float32Array.from(take(Int8Array, header.tokens.length), (value) => (value / 127) * header.heats[id]),
     })),
-    guesses: header.guesses.map((list) => list.map(([word, p]) => ({ word, p }))),
     group, match, tops, concepts: FEATURES, contributions, outputRank, baseline, backend: 'example', warnings: [],
   };
 }
@@ -146,4 +143,66 @@ export function decodeNotes(buffer: ArrayBuffer): (neuron: number) => Explanatio
     const list = (slot: number) => read(slot).filter((i) => i !== NONE).map((i) => words[i]);
     return { promotes: list(0), suppresses: list(1), feeds: links(0), fedBy: links(1) };
   };
+}
+
+/**
+ * Whole traces of a few sentences, so the example can be explored without its
+ * weights. Large arrays are stored in one byte per number, on a square-root
+ * scale that keeps small values distinct. Layout: u32 header length, JSON
+ * header padded to 4 bytes, then each trace's arrays in the order below.
+ */
+const PACKED = ['activations', 'stream'] as const;
+const EXACT = ['score', 'startPush', 'attentionPush', 'neuronsPush', 'headPush', 'moverPush'] as const;
+
+type TraceHead = Pick<Trace, 'text' | 'tokens' | 'lead' | 'stops' | 'guesses'> & { most: number[]; lengths: number[] };
+
+export function encodeTraces(traces: Trace[]): Uint8Array {
+  const parts: Uint8Array[] = [];
+  const raw = (view: ArrayBufferView) => {
+    const bytes = new Uint8Array(Math.ceil(view.byteLength / 4) * 4);
+    bytes.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+    parts.push(bytes);
+  };
+  const heads = traces.map((trace): TraceHead => {
+    const most = PACKED.map((name) => largest(trace[name].length, (i) => trace[name][i]));
+    EXACT.forEach((name) => raw(trace[name]));
+    raw(trace.movers);
+    PACKED.forEach((name, k) => raw(Int8Array.from(trace[name], (value) => Math.round(Math.sign(value) * Math.sqrt(Math.abs(value) / most[k]) * 127))));
+    raw(trace.attention);
+    return {
+      text: trace.text, tokens: trace.tokens, lead: trace.lead, stops: trace.stops, guesses: trace.guesses.map((list) => list.map(roundGuesses)), most,
+      lengths: [...EXACT.map((name) => trace[name].length), trace.movers.length, ...PACKED.map((name) => trace[name].length), trace.attention.length],
+    };
+  });
+  let text = JSON.stringify(heads);
+  while (new TextEncoder().encode(text).length % 4) text += ' ';
+  const head = new TextEncoder().encode(text);
+  const out = new Uint8Array(4 + head.length + parts.reduce((sum, part) => sum + part.length, 0));
+  new DataView(out.buffer).setUint32(0, head.length, true);
+  out.set(head, 4);
+  let offset = 4 + head.length;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+export function decodeTraces(buffer: ArrayBuffer): Trace[] {
+  const headLength = new DataView(buffer).getUint32(0, true);
+  const heads = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 4, headLength))) as TraceHead[];
+  let offset = 4 + headLength;
+  return heads.map(({ most, lengths, ...rest }) => {
+    let k = 0;
+    const take = <T>(kind: { new (buffer: ArrayBuffer, offset: number, length: number): T; BYTES_PER_ELEMENT: number }): T => {
+      const length = lengths[k++];
+      const view = new kind(buffer, offset, length);
+      offset += Math.ceil((length * kind.BYTES_PER_ELEMENT) / 4) * 4;
+      return view;
+    };
+    const exact = Object.fromEntries(EXACT.map((name) => [name, take(Float32Array)])) as Pick<Trace, typeof EXACT[number]>;
+    const movers = take(Uint32Array);
+    const packed = Object.fromEntries(PACKED.map((name, i) => [name, Float32Array.from(take(Int8Array), (value) => Math.sign(value) * (value / 127) ** 2 * most[i])])) as Pick<Trace, typeof PACKED[number]>;
+    return { ...rest, ...exact, movers, ...packed, attention: take(Uint8Array), off: null };
+  });
 }

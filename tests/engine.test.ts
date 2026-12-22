@@ -6,6 +6,7 @@ import { Explainer, measureContributions } from '../src/ml/effects';
 import { runSentences } from '../src/ml/engine';
 import { loadWeights, modelSpecFromConfig } from '../src/ml/model';
 import { openTokenizer } from '../src/ml/tokenizer';
+import { traceSentence } from '../src/ml/trace';
 import { config, safetensors, shapes, type Dtype, type Family } from './helpers';
 
 const FAMILIES: Family[] = ['gpt2', 'gpt_neox', 'gpt_neo', 'opt', 'llama'];
@@ -78,6 +79,40 @@ for (const type of FAMILIES) {
     }
   });
   assert.ok(Math.abs(contributions.reduce((a, b) => a + b, 0) - expected) < 1e-4);
+}
+
+// A trace explains the guess exactly: every part's push adds up to the score, and each head's to its layer's attention.
+for (const type of FAMILIES) {
+  const { spec, weights } = await open(type);
+  const explainer = new Explainer(spec, weights, async () => weights.embeddings, (id) => `w${id}`);
+  const ids = [3, 7, 1, 12, 5];
+  const lab = { spec, weights, engine: new CpuEngine(spec, weights), explainer, maxTokens: 8, codec: { encode: () => ({ ids, lead: 0 }), text: (id: number) => `w${id}` } };
+  const plain = { group: new Uint8Array(spec.layerCount * spec.intermediateSize), baseline: { rest: new Float32Array(spec.layerCount * spec.intermediateSize) } };
+  const trace = await traceSentence(lab as never, plain as never, 'anything');
+  near(trace.activations.subarray(4 * spec.layerCount * spec.intermediateSize), reference[type], 2e-5, `${type} traced`);
+  const { layerCount: L, headCount: H } = spec;
+  const { hidden } = await runSentences(spec, weights, lab.engine, [ids], { everyToken: true });
+  near(trace.stream.subarray(L * 5 * spec.hiddenSize), hidden, 1e-6, `${type} stream`);
+  for (let t = 0; t < 5; t++) {
+    let sum = trace.startPush[t];
+    for (let l = 0; l < L; l++) {
+      sum += trace.attentionPush[t * L + l] + trace.neuronsPush[t * L + l];
+      if (!weights.layers[l].attentionOut.bias) {
+        const heads = trace.headPush.subarray((t * L + l) * H, (t * L + l + 1) * H).reduce((a, b) => a + b, 0);
+        assert.ok(Math.abs(heads - trace.attentionPush[t * L + l]) < 1e-4, `${type} heads`);
+      }
+    }
+    assert.ok(Math.abs(sum - trace.score[t]) < 1e-4, `${type}: ${sum} is not ${trace.score[t]}`);
+  }
+  for (let row = 0; row < L * H * 5; row++) {
+    const read = trace.attention.subarray(row * 5, row * 5 + 5);
+    assert.ok(Math.abs(read.reduce((a, b) => a + b, 0) - 255) <= 3 && read.subarray((row % 5) + 1).every((value) => !value));
+  }
+  const guesses = await new Promise<string[]>((done) => {
+    const words: string[] = [];
+    explainer.guess(hidden, (_, chances) => { words.push(explainer.top(chances, 1)[0].word); }).then(() => done(words));
+  });
+  assert.deepEqual(trace.guesses.map((list) => list.at(-1)![0].word), guesses);
 }
 
 // Links run forwards only, are ordered by strength, and agree from both ends.

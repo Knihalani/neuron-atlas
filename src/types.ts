@@ -98,8 +98,6 @@ export interface Atlas {
   contributions: Float32Array;
   /** Rank, 0 to 1, of how strongly each neuron writes to the output. */
   outputRank: Float32Array;
-  /** The model's next-word guesses after every token. Only the bundled example has them. */
-  guesses?: Guess[][];
   baseline: Baseline;
   backend: 'webgpu' | 'cpu' | 'example';
   warnings: string[];
@@ -122,17 +120,36 @@ export interface Explanation {
   fedBy: Array<{ neuron: number; weight: number }>;
 }
 
-export interface Reading {
+/** One sentence's whole trip through the model. T tokens, L layers, H heads, N neurons. */
+export interface Trace {
   text: string;
   tokens: string[];
-  /** tokens × neurons, in standard deviations above usual firing. Null for the bundled example's own sentences. */
-  responses: Float32Array | null;
-  /** groups × tokens: how strongly each group fires, where 1 is its strongest in the test text. */
-  levels: Float32Array[];
-  /** The model's guesses for the next word after each token. */
-  guesses: Guess[][];
-  /** The same with one group switched off. */
-  without: { group: number; guesses: Guess[][] } | null;
+  /** Tokens the tokenizer puts in front by itself. */
+  lead: number;
+  /** T × N: every neuron's activation. */
+  activations: Float32Array;
+  /** (L + 1) × T × hidden size: the residual stream entering each layer, then leaving the last. */
+  stream: Float32Array;
+  /** L × H × T × T, out of 255: how much of each token (last axis) a head reads at each token. */
+  attention: Uint8Array;
+  /** Stream positions, 0 to L, at which the best guess so far was read out. */
+  stops: number[];
+  /** By token, then by stop: the likeliest next words. The last stop is the model's real answer. */
+  guesses: Guess[][][];
+  /** What made the best guess's score, by token. Everything adds up to `score`, in logits above the average word. */
+  score: Float32Array;
+  /** T: from the word and position themselves. */
+  startPush: Float32Array;
+  /** T × L: from attention and from the neurons, each with its layer's constant offset. */
+  attentionPush: Float32Array;
+  neuronsPush: Float32Array;
+  /** T × L × H. */
+  headPush: Float32Array;
+  /** T × MOVERS: the neurons that moved the score most, and by how much. */
+  movers: Uint32Array;
+  moverPush: Float32Array;
+  /** The group held off during this run. */
+  off: number | null;
 }
 
 export interface UploadedFile { file: File; path: string }
@@ -151,7 +168,7 @@ export type WorkerOutMessage =
   | { type: 'progress'; detail: string; progress: number }
   | { type: 'atlas'; atlas: Atlas }
   | { type: 'ready'; backend: 'webgpu' | 'cpu' }
-  | { type: 'reading'; id: number; reading: Reading }
+  | { type: 'trace'; id: number; trace: Trace }
   | { type: 'read-error'; id: number; error: string }
   | { type: 'explanation'; neuron: number; explanation: Explanation }
   | { type: 'effect'; target: EffectTarget; effect: Effect }

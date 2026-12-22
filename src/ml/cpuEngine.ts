@@ -33,6 +33,18 @@ export function openKernels(): { memory: WebAssembly.Memory; kernels: Kernels } 
 /** The low 128 KB of kernel memory hold the compiler's own stack. */
 export const KERNEL_BASE = 1 << 17;
 
+/**
+ * Watches a run from the inside. The arrays are live kernel memory, so copy what you keep.
+ * `stream` is the residual stream entering a layer, with one extra call after the last.
+ */
+export interface Probe {
+  stream(layer: number, rows: Float32Array): void;
+  /** Queries, keys and values, positions applied. */
+  qkv(layer: number, rows: Float32Array): void;
+  /** What every head read, before it is mixed back into the stream. */
+  heads(layer: number, rows: Float32Array): void;
+}
+
 /** Runs on the processor with SIMD. Used where WebGPU is missing, and as the reference in tests. */
 export class CpuEngine implements Engine {
   readonly backend = 'cpu' as const;
@@ -40,7 +52,7 @@ export class CpuEngine implements Engine {
 
   constructor(private spec: ModelSpec, private weights: Weights) {}
 
-  async run(batch: Batch, capture: number[], { onLayer, silence }: { onLayer?: (layer: number) => void; silence?: Silence } = {}): Promise<Captured> {
+  async run(batch: Batch, capture: number[], { onLayer, silence, probe }: { onLayer?: (layer: number) => void; silence?: Silence; probe?: Probe } = {}): Promise<Captured> {
     const { spec, room: { kernels, memory } } = this;
     const { rows } = batch;
     const { hiddenSize: dim, intermediateSize: inter, headCount, kvHeadCount, headDim, qkv } = spec;
@@ -100,16 +112,19 @@ export class CpuEngine implements Engine {
     const neurons = spec.layerCount * inter;
     const activations = new Float32Array(capture.length * neurons);
     for (const [index, layer] of this.weights.layers.entries()) {
+      probe?.stream(index, f32.subarray(x / 4, x / 4 + rows * dim));
       normalise(layer.norm1);
       multiply(normed, layer.qkv, mixed);
       if (tables) {
         for (let h = 0; h < headCount; h++) kernels.rotary(mixed + h * qkv.qStride * 4, start, cosine, sine, rows, qkv.width, tables.half);
         for (let h = 0; h < kvHeadCount; h++) kernels.rotary(mixed + (qkv.kBase + h * qkv.kvStride) * 4, start, cosine, sine, rows, qkv.width, tables.half);
       }
+      probe?.qkv(index, f32.subarray(mixed / 4, mixed / 4 + rows * qkv.width));
       for (let h = 0; h < headCount; h++) {
         const shared = Math.floor((h * kvHeadCount) / headCount) * qkv.kvStride;
         kernels.attention(mixed, start, inner + h * headDim * 4, scores, rows, qkv.width, h * qkv.qStride, qkv.kBase + shared, qkv.vBase + shared, headDim, attentionWidth, spec.scaleAttention ? 1 / Math.sqrt(headDim) : 1);
       }
+      probe?.heads(index, f32.subarray(inner / 4, inner / 4 + rows * attentionWidth));
       multiply(inner, layer.attentionOut, attended);
       if (!spec.parallelResidual) kernels.add(x, attended, rows * dim);
       normalise(layer.norm2);
@@ -126,6 +141,7 @@ export class CpuEngine implements Engine {
       kernels.add(x, written, rows * dim);
       onLayer?.(index);
     }
+    probe?.stream(spec.layerCount, f32.subarray(x / 4, x / 4 + rows * dim));
     const hidden = new Float32Array(capture.length * dim);
     capture.forEach((row, i) => hidden.set(f32.subarray(x / 4 + row * dim, x / 4 + (row + 1) * dim), i * dim));
     return { activations, hidden };
