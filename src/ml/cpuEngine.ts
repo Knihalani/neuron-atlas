@@ -3,6 +3,8 @@ import type { RuntimeWeights } from './model';
 
 export interface ForwardCapture {
   activations: Float32Array;
+  /** Activations at every token, `sequenceLength × neuronCount`. Only present when requested. */
+  tokenActivations?: Float32Array;
   finalHidden: Float32Array;
   sequenceLength: number;
 }
@@ -74,7 +76,7 @@ export class CpuTransformerEngine {
 
   constructor(private spec: ModelSpec, private weights: RuntimeWeights) {}
 
-  forward(inputIds: number[]): ForwardCapture {
+  forward(inputIds: number[], captureTokens = false): ForwardCapture {
     const seq = inputIds.length;
     const { hiddenSize: dim, intermediateSize: inter, layerCount, headCount, headDim } = this.spec;
     if (this.spec.architecture === 'gpt2' && seq > (this.weights.positions?.length ?? 0) / dim) {
@@ -101,6 +103,7 @@ export class CpuTransformerEngine {
     const fc = zeros(seq * inter);
     const mlp = zeros(seq * dim);
     const activations = new Float32Array(layerCount * inter);
+    const tokenActivations = captureTokens ? new Float32Array(seq * layerCount * inter) : undefined;
     const rotaryDim = this.spec.rotaryDim ?? 0;
     const rotaryHalf = rotaryDim / 2;
 
@@ -197,6 +200,11 @@ export class CpuTransformerEngine {
       for (let i = 0; i < seq * inter; i++) fc[i] = activation(fc[i]);
       const finalBase = (seq - 1) * inter;
       activations.set(fc.subarray(finalBase, finalBase + inter), layer * inter);
+      if (tokenActivations) {
+        for (let row = 0; row < seq; row++) {
+          tokenActivations.set(fc.subarray(row * inter, (row + 1) * inter), (row * layerCount + layer) * inter);
+        }
+      }
       matmulRows(fc, this.weights.layers[layer].downWeight, this.weights.layers[layer].downBias, seq, inter, dim, mlp);
     };
 
@@ -224,6 +232,6 @@ export class CpuTransformerEngine {
     const finalHidden = new Float32Array(dim);
     const finalBase = (seq - 1) * dim;
     for (let d = 0; d < dim; d++) finalHidden[d] = x[finalBase + d];
-    return { activations, finalHidden, sequenceLength: seq };
+    return { activations, tokenActivations, finalHidden, sequenceLength: seq };
   }
 }

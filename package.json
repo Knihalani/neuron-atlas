@@ -1,27 +1,26 @@
 {
   "name": "neuron-atlas",
   "version": "1.0.0",
-  "description": "Client-side 3D interpretability explorer for small language models",
+  "description": "Client-side interpretability explorer for small language models",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
-    "test": "tsx tests/math.test.ts"
+    "test": "tsx tests/math.test.ts && tsx tests/atlas.test.ts",
+    "build:example": "tsx scripts/build-example.ts"
   },
   "keywords": [],
   "author": "",
   "license": "MIT",
   "dependencies": {
-    "@fontsource/ibm-plex-mono": "^5.3.2",
-    "@fontsource/ibm-plex-sans": "^5.3.1",
+    "@fontsource-variable/archivo": "^5.3.1",
+    "@fontsource-variable/literata": "^5.3.1",
     "@huggingface/transformers": "^4.3.2",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "@types/three": "^0.187.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "three": "^0.188.0",
     "typescript": "^7.1.2",
     "vite": "^8.4.5",
     "zustand": "^5.1.0"
