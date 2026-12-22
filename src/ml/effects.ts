@@ -100,22 +100,24 @@ function largest(values: Float32Array, limit: number, allow: (index: number) => 
 /** Tokenizers number common words first. Past these come fragments and strings the model barely trained on. */
 const COMMON_TOKENS = 20000;
 
+interface Tables { room: ReturnType<typeof openKernels>; writes: number; reads: number; words: number; wordCount: number; ask: number; answer: number }
+
 /**
  * Answers "what does this neuron do to the rest of the model" straight from the
  * weights, without running anything. Prepares its tables on the first question,
  * after which each answer takes a few milliseconds.
  */
 export class Explainer {
-  private tables?: { room: ReturnType<typeof openKernels>; writes: number; reads: number; words: number; wordCount: number; ask: number; answer: number };
+  private tables?: Promise<Tables>;
   private readable = new Map<number, boolean>();
 
   constructor(private spec: ModelSpec, private weights: Weights, private loadUnembedding: () => Promise<RawTensor>, private word: (id: number) => string) {}
 
-  private async prepare() {
+  private async prepare(): Promise<Tables> {
     const { hiddenSize: dim, intermediateSize: inter, layerCount } = this.spec;
     const neurons = layerCount * inter;
     const table = await this.loadUnembedding();
-    const wordCount = Math.min(COMMON_TOKENS, table.shape[0], this.spec.vocabSize);
+    const wordCount = Math.min(table.shape[0], this.spec.vocabSize);
     const room = openKernels();
     let top = KERNEL_BASE;
     const reserve = (floats: number) => { const at = top; top += Math.ceil(floats / 4) * 16; return at; };
@@ -148,14 +150,12 @@ export class Explainer {
       // In gated MLPs the gates come first, and they decide whether the neuron fires.
       fill(reads + at, layer.up, layer.up.order === 'output-rows', layer.norm2.weight);
     });
-    const { weight } = this.weights.finalNorm;
-    const rows = toFloat32({ dtype: table.dtype, shape: [wordCount * dim], bytes: table.bytes.subarray(0, (table.bytes.length / table.shape[0]) * wordCount) });
-    for (let i = 0; i < rows.length; i++) all[words / 4 + i] = rows[i] * weight[i % dim];
+    all.set(toFloat32({ dtype: table.dtype, shape: [wordCount * dim], bytes: table.bytes.subarray(0, (table.bytes.length / table.shape[0]) * wordCount) }), words / 4);
     return { room, writes, reads, words, wordCount, ask, answer };
   }
 
   async explain(neurons: number[], limit = 6): Promise<Explanation[]> {
-    const t = this.tables ??= await this.prepare();
+    const t = await (this.tables ??= this.prepare());
     const { hiddenSize: dim, intermediateSize: inter, layerCount } = this.spec;
     const all = new Float32Array(t.room.memory.buffer);
     const out: Explanation[] = [];
@@ -174,13 +174,55 @@ export class Explainer {
       const count = layerCount * inter;
       compare(t.writes, t.reads, count, (i, row) => { found[i].feeds = strongest(row, layerOf(i) + 1, layerCount); });
       compare(t.reads, t.writes, count, (i, row) => { found[i].fedBy = strongest(row, 0, layerOf(i)); });
-      compare(t.writes, t.words, t.wordCount, (i, row) => {
+      // The final norm rescales each dimension before words are chosen.
+      const { weight } = this.weights.finalNorm;
+      const common = Math.min(COMMON_TOKENS, t.wordCount);
+      group.forEach((n, i) => { for (let d = 0; d < dim; d++) all[t.ask / 4 + i * dim + d] = all[t.writes / 4 + n * dim + d] * weight[d]; });
+      t.room.kernels.matmul(t.ask, t.words, 0, t.answer, group.length, dim, common);
+      group.forEach((_, i) => {
+        const row = all.subarray(t.answer / 4 + i * common, t.answer / 4 + (i + 1) * common);
         found[i].promotes = largest(row, limit, this.isWord).map(this.word);
         found[i].suppresses = largest(row.map((value) => -value), limit, this.isWord).map(this.word);
       });
       out.push(...found);
     }
     return out;
+  }
+
+  /** The model's full next-word probabilities, one row at a time, from its final states. */
+  async guess(hidden: Float32Array, visit: (row: number, chances: Float32Array) => void): Promise<void> {
+    const t = await (this.tables ??= this.prepare());
+    const dim = this.spec.hiddenSize;
+    const all = new Float32Array(t.room.memory.buffer);
+    const { weight, bias } = this.weights.finalNorm;
+    const rows = hidden.length / dim;
+    for (let first = 0; first < rows; first += BATCH) {
+      const count = Math.min(BATCH, rows - first);
+      for (let r = 0; r < count; r++) {
+        const x = hidden.subarray((first + r) * dim, (first + r + 1) * dim);
+        const mean = this.spec.norm === 'rms' ? 0 : x.reduce((a, b) => a + b, 0) / dim;
+        const scale = 1 / Math.sqrt(x.reduce((a, b) => a + (b - mean) ** 2, 0) / dim + this.spec.normEps);
+        for (let d = 0; d < dim; d++) all[t.ask / 4 + r * dim + d] = (x[d] - mean) * scale * weight[d] + (bias?.[d] ?? 0);
+      }
+      t.room.kernels.matmul(t.ask, t.words, 0, t.answer, count, dim, t.wordCount);
+      for (let r = 0; r < count; r++) {
+        const row = all.slice(t.answer / 4 + r * t.wordCount, t.answer / 4 + (r + 1) * t.wordCount);
+        const high = row.reduce((a, b) => Math.max(a, b), -Infinity);
+        let total = 0;
+        for (let i = 0; i < row.length; i++) total += row[i] = Math.exp(row[i] - high);
+        for (let i = 0; i < row.length; i++) row[i] /= total;
+        visit(first + r, row);
+      }
+    }
+  }
+
+  /** The likeliest next words, as readers would see them. */
+  top(chances: Float32Array, limit = 5): Array<{ id: number; word: string; p: number }> {
+    return largest(chances, limit, () => true).map((id) => ({ id, word: this.word(id), p: chances[id] }));
+  }
+
+  best(values: Float32Array, limit: number): string[] {
+    return largest(values, limit, (id) => values[id] > 0 && this.isWord(id)).map(this.word);
   }
 
   private isWord = (id: number) => {

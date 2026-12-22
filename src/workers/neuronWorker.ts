@@ -1,14 +1,13 @@
 /// <reference lib="webworker" />
-import { analyzeModel } from '../ml/analyzeModel';
-import type { Baseline } from '../ml/analyze';
+import { analyzeModel, measureEffect, readSentence, type Lab, type Mapped } from '../ml/analyzeModel';
 import { cleanRelativePath, openRepo, openUpload, type Checkpoint } from '../ml/checkpoint';
 import { CpuEngine } from '../ml/cpuEngine';
 import { Explainer } from '../ml/effects';
 import { MAX_TOKENS, runSentences, type Engine } from '../ml/engine';
 import { GpuEngine } from '../ml/gpuEngine';
-import { loadWeights, modelSpecFromConfig, type Weights } from '../ml/model';
-import { openTokenizer, type TextCodec } from '../ml/tokenizer';
-import type { ModelSource, ModelSpec, WorkerInMessage, WorkerOutMessage } from '../types';
+import { loadWeights, modelSpecFromConfig } from '../ml/model';
+import { openTokenizer } from '../ml/tokenizer';
+import type { ModelSource, WorkerInMessage, WorkerOutMessage } from '../types';
 
 function post(message: WorkerOutMessage, transfer: Transferable[] = []) {
   (self as DedicatedWorkerGlobalScope).postMessage(message, transfer);
@@ -21,17 +20,7 @@ function progress(detail: string, value: number) {
 const megabytes = (bytes: number) => Math.round(bytes / 1e6).toLocaleString('en-US');
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-interface Session {
-  spec: ModelSpec;
-  weights: Weights;
-  engine: Engine;
-  codec: TextCodec;
-  explainer: Explainer;
-  baseline: Baseline;
-  maxTokens: number;
-}
-
-let session: Session | null = null;
+let session: { lab: Lab; atlas: Mapped } | null = null;
 
 async function open(source: ModelSource): Promise<{ name: string; checkpoint: Checkpoint; read: (file: string) => Promise<string | undefined> }> {
   if (source.kind === 'repo') {
@@ -59,7 +48,7 @@ async function open(source: ModelSource): Promise<{ name: string; checkpoint: Ch
   };
 }
 
-async function load(source: ModelSource, known?: Baseline) {
+async function load(source: ModelSource, known?: Mapped) {
   const warnings: string[] = [];
   progress(source.kind === 'files' ? 'Reading the model files' : `Finding ${source.repoId}`, 0.01);
   const { name, checkpoint, read } = await open(source);
@@ -96,35 +85,22 @@ async function load(source: ModelSource, known?: Baseline) {
   const explainer = new Explainer(spec, weights, async () => (
     weights.tied ? weights.embeddings : (await checkpoint.fetch([weights.unembedding])).get(weights.unembedding)!
   ), codec.text);
-  const opened = { spec, weights, engine, codec, explainer, maxTokens };
+  const lab: Lab = { spec, weights, engine, codec, explainer, maxTokens };
   if (known) {
-    session = { ...opened, baseline: known };
+    session = { lab, atlas: known };
     post({ type: 'ready', backend: engine.backend });
     return;
   }
   progress('Reading the test sentences', 0.88);
-  const atlas = await analyzeModel(spec, weights, engine, codec, maxTokens, {
-    warnings,
-    onProgress: (fraction) => progress('Reading the test sentences', 0.88 + 0.1 * fraction),
-  });
-  session = { ...opened, baseline: atlas.baseline };
+  const atlas = await analyzeModel(lab, { warnings, onProgress: (fraction) => progress('Reading the test sentences', 0.88 + 0.1 * fraction) });
+  session = { lab, atlas };
   post({ type: 'atlas', atlas });
 }
 
-/** Responses at every token. The model is causal, so each one reflects only the words up to that point. */
-async function read(id: number, text: string) {
+async function read(id: number, text: string, off: number | null) {
   if (!session) throw new Error('The model is not loaded yet.');
-  const { spec, weights, engine, codec, baseline, maxTokens } = session;
-  const { ids, lead } = codec.encode(text, maxTokens);
-  if (ids.length <= lead) throw new Error('Type at least one word.');
-  const { activations } = await runSentences(spec, weights, engine, [ids], { everyToken: true });
-  const neurons = spec.layerCount * spec.intermediateSize;
-  const responses = activations.slice(lead * neurons);
-  for (let i = 0; i < responses.length; i++) {
-    const n = i % neurons;
-    responses[i] = (responses[i] - baseline.mean[n]) / baseline.sd[n];
-  }
-  post({ type: 'reading', id, reading: { text, tokens: ids.slice(lead).map(codec.text), responses } }, [responses.buffer]);
+  const reading = await readSentence(session.lab, session.atlas, text, off);
+  post({ type: 'reading', id, reading }, [reading.responses!.buffer]);
 }
 
 // One job at a time, in order.
@@ -135,11 +111,14 @@ self.onmessage = (event: MessageEvent<WorkerInMessage>) => {
   queue = queue.then(async () => {
     switch (message.type) {
       case 'load':
-        return load(message.source, message.baseline).catch((error) => post({ type: 'error', error: messageOf(error) }));
+        return load(message.source, message.atlas).catch((error) => post({ type: 'error', error: messageOf(error) }));
       case 'read':
-        return read(message.id, message.text).catch((error) => post({ type: 'read-error', id: message.id, error: messageOf(error) }));
+        return read(message.id, message.text, message.off).catch((error) => post({ type: 'read-error', id: message.id, error: messageOf(error) }));
       case 'explain':
-        if (session) post({ type: 'explanation', neuron: message.neuron, explanation: (await session.explainer.explain([message.neuron]))[0] });
+        if (session) post({ type: 'explanation', neuron: message.neuron, explanation: (await session.lab.explainer.explain([message.neuron]))[0] });
+        return;
+      case 'effect':
+        if (session) post({ type: 'effect', target: message.target, effect: await measureEffect(session.lab, session.atlas, message.target) });
     }
-  });
+  }).catch((error) => post({ type: 'error', error: messageOf(error) }));
 };

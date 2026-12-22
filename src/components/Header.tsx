@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
-import { signed } from '../color';
+import { FAMILIES } from '../colors';
 import { fromInput } from '../files';
 import { neuronName, parseNeuron, useAtlas, type Place } from '../store';
 import type { Atlas, ModelSource } from '../types';
@@ -10,11 +10,9 @@ export function Header({ atlas }: { atlas: Atlas | null }) {
   const go = useAtlas((s) => s.go);
   return (
     <header className="top">
-      <button className="brand" onClick={() => go({ concept: null, cluster: null, layer: null, neuron: null })}>
+      <button className="brand" onClick={() => { go({}); window.dispatchEvent(new Event('atlas:recentre')); }}>
         <svg viewBox="0 0 20 20" aria-hidden="true">
-          <rect className="m" x="1" y="1" width="5" height="5" rx="1.2" /><rect className="m" x="1" y="7.5" width="5" height="5" rx="1.2" /><rect className="m" x="1" y="14" width="5" height="5" rx="1.2" />
-          <rect className="m" x="7.5" y="1" width="5" height="5" rx="1.2" /><rect className="n" x="7.5" y="7.5" width="5" height="5" rx="1.2" /><rect className="l" x="7.5" y="14" width="5" height="5" rx="1.2" />
-          <rect className="n" x="14" y="1" width="5" height="5" rx="1.2" /><rect className="l" x="14" y="7.5" width="5" height="5" rx="1.2" />
+          <circle cx="7" cy="7.5" r="4.6" fill="#ff7d5c" /><circle cx="14.6" cy="5.4" r="3" fill="#ffc744" /><circle cx="13.6" cy="13.6" r="4.2" fill="#79a8ff" /><circle cx="5.6" cy="15.6" r="2.4" fill="#4fd6a8" />
         </svg>
         Neuron Atlas
       </button>
@@ -108,15 +106,16 @@ function Find({ atlas }: { atlas: Atlas }) {
     if (!query) return [];
     const neuron = parseNeuron(atlas, query);
     if (neuron !== null) {
-      return [{ key: 'n', title: neuronName(atlas, neuron), note: `${atlas.concepts[atlas.concept[neuron]].label} ${signed(atlas.score[neuron])}`, place: { neuron } as Partial<Place> }];
+      const group = atlas.groups[atlas.group[neuron]];
+      return [{ key: 'n', title: `Neuron ${neuronName(atlas, neuron)}`, note: group.label, hex: FAMILIES[group.family].hex, place: { neuron } as Partial<Place> }];
     }
-    const concepts = atlas.concepts.map((concept, index) => ({ key: concept.id, title: concept.label, note: concept.description, place: { concept: index, neuron: null } as Partial<Place> }));
-    const groups = atlas.clusters.map((item) => ({ key: `g${item.id}`, title: item.label, note: `Group of ${item.size.toLocaleString('en-US')} neurons`, place: { cluster: item.id, neuron: null } as Partial<Place> }));
-    return [...concepts, ...groups]
+    const groups = atlas.groups.map((item) => ({ key: `g${item.id}`, title: item.label, note: `${item.size.toLocaleString('en-US')} neurons`, hex: FAMILIES[item.family].hex, place: { group: item.id } as Partial<Place> }));
+    const concepts = atlas.concepts.map((concept, index) => ({ key: concept.id, title: concept.label, note: 'Trait', hex: '#fff', place: { trait: index } as Partial<Place> }));
+    return [...groups, ...concepts]
       .filter((item) => `${item.title} ${item.note}`.toLowerCase().includes(query))
       .sort((a, b) => Number(b.title.toLowerCase().includes(query)) - Number(a.title.toLowerCase().includes(query)))
       .slice(0, 7);
-  }, [atlas, text]);
+  }, [atlas.group, text]);
 
   const choose = (index: number) => {
     const result = results[index];
@@ -136,8 +135,8 @@ function Find({ atlas }: { atlas: Atlas }) {
         aria-expanded={open && results.length > 0}
         aria-controls="find-results"
         aria-activedescendant={open && results[active] ? `find-${results[active].key}` : undefined}
-        aria-label="Find a concept, group or neuron"
-        placeholder="Find a concept, group, or neuron like 3.1182"
+        aria-label="Find a group, trait or neuron"
+        placeholder="Find numbers, places, or neuron 3.1182"
         value={text}
         autoComplete="off"
         spellCheck={false}
@@ -161,7 +160,7 @@ function Find({ atlas }: { atlas: Atlas }) {
               aria-selected={i === active}
               onPointerMove={() => setActive(i)}
               onPointerDown={(event) => { event.preventDefault(); choose(i); }}
-            >{result.title}<span>{result.note}</span></li>
+            ><i style={{ background: result.hex }} />{result.title}<span>{result.note}</span></li>
           ))}
           {!results.length && <li className="none">Nothing matches. Layers run 0 to {atlas.model.layerCount - 1}, neurons 0 to {(atlas.model.intermediateSize - 1).toLocaleString('en-US')}.</li>}
         </ul>

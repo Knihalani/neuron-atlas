@@ -401,7 +401,9 @@ export async function openUpload(files: UploadedFile[]): Promise<Checkpoint> {
 export async function openRepo(repoId: string): Promise<{ checkpoint: Checkpoint; base: string; paths: string[] }> {
   // The very first version of the cache held whole files; free that space.
   void globalThis.caches?.delete('neuron-atlas-weights').catch(() => {});
-  const response = await fetch(`https://huggingface.co/api/models/${repoId}?blobs=true`);
+  const response = await fetch(`https://huggingface.co/api/models/${repoId}?blobs=true`).catch(() => {
+    throw new Error('Hugging Face can’t be reached from this page. Check your connection, or open a model folder from this computer in the model menu.');
+  });
   if (response.status === 401 || response.status === 403) throw new Error(`${repoId} is private, gated, or doesn’t exist. Only public models can be loaded by name.`);
   if (!response.ok) throw new Error(`Hugging Face has no public model called “${repoId}”. Check the spelling, including the owner before the slash.`);
   const info = await response.json() as { sha?: string; siblings?: Array<{ rfilename: string; size?: number }> };

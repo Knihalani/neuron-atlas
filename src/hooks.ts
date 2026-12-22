@@ -1,6 +1,5 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
-import { conceptReader } from './ml/analyze';
-import { useAtlas } from './store';
+import { useMemo, useSyncExternalStore } from 'react';
+import { peak } from './ml/analyze';
 import type { Atlas } from './types';
 
 function useMedia(query: string): boolean {
@@ -11,64 +10,46 @@ function useMedia(query: string): boolean {
   }, () => media.matches);
 }
 
-export const useDark = () => useMedia('(prefers-color-scheme: dark)');
 export const useStill = () => useMedia('(prefers-reduced-motion: reduce)');
+export const useNarrow = () => useMedia('(max-width: 820px)');
 
-export function useSize<T extends HTMLElement>(): [(node: T | null) => void, { width: number; height: number }] {
-  const [node, setNode] = useState<T | null>(null);
-  const [size, setSize] = useState({ width: 0, height: 0 });
-  useEffect(() => {
-    if (!node) return;
-    const observer = new ResizeObserver(([entry]) => {
-      const { width, height } = entry.contentRect;
-      setSize({ width: Math.round(width), height: Math.round(height) });
-    });
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [node]);
-  return [setNode, size];
-}
-
-/** The typed sentence's responses up to the chosen token, or null when no sentence is active. */
-export function useTokenResponses(atlas: Atlas): Float32Array | null {
-  const reading = useAtlas((s) => s.reading);
-  const token = useAtlas((s) => s.token);
-  return useMemo(
-    () => reading && reading.responses.subarray(token * atlas.neuronCount, (token + 1) * atlas.neuronCount),
-    [reading, token, atlas],
-  );
-}
-
-/**
- * The number each pillar or square shows: the live response while a sentence is
- * being read, else the chosen concept, else each neuron's own clearest concept.
- */
-export function useNeuronValues(atlas: Atlas): Float32Array {
-  const responses = useTokenResponses(atlas);
-  const concept = useAtlas((s) => s.concept);
-  const lens = useAtlas((s) => s.lens);
+/** How much of a trait each group's neurons supply, and the neurons that supply most. */
+export function useTrait(atlas: Atlas, trait: number | null) {
   return useMemo(() => {
-    if (responses) return responses;
+    if (trait === null) return null;
     const width = atlas.concepts.length;
-    // Pairs that disagree say nothing reliable, so those stay grey and sit between the two colours.
-    if (concept === null) return atlas.score.map((score, n) => (atlas.consistent[n] ? score : score * 1e-3));
-    if (lens === 'response') return atlas.score.map((_, n) => atlas.scores[n * width + concept]);
-    let most = 0;
-    for (let n = 0; n < atlas.neuronCount; n++) most = Math.max(most, Math.abs(atlas.contributions[n * width + concept]));
-    // A few neurons supply most of a concept. The root keeps the smaller ones visible beside them.
-    return atlas.score.map((_, n) => {
-      const share = atlas.contributions[n * width + concept] / (most || 1);
-      return Math.sign(share) * Math.sqrt(Math.abs(share)) * 6;
-    });
-  }, [atlas, responses, concept, lens]);
+    const share = (n: number) => atlas.contributions[n * width + trait];
+    const groups = atlas.groups.map((group) => ({ group, share: 0 }));
+    const order = Array.from({ length: atlas.neuronCount }, (_, n) => n);
+    for (const n of order) groups[atlas.group[n]].share += share(n);
+    order.sort((a, b) => share(b) - share(a));
+    const most = Math.abs(share(order[0])) || 1;
+    return {
+      groups: groups.sort((a, b) => b.share - a.share),
+      neurons: order.slice(0, 8).map((neuron) => ({ neuron, share: share(neuron) })),
+      // A few neurons supply most of a trait. The root keeps the smaller ones visible beside them.
+      levels: Float32Array.from({ length: atlas.neuronCount }, (_, n) => Math.sqrt(Math.max(0, share(n)) / most)),
+    };
+  }, [atlas.group, trait]);
 }
 
-/** tokens × concepts for the typed sentence. */
-export function useConceptReadings(atlas: Atlas): Float32Array[] | null {
-  const reading = useAtlas((s) => s.reading);
-  const reader = useMemo(() => conceptReader(atlas), [atlas]);
-  return useMemo(
-    () => reading && reading.tokens.map((_, t) => reader(reading.responses, t * atlas.neuronCount)),
-    [reading, reader, atlas],
-  );
+/** How brightly a group should glow for its level, so only words that really set it off light it. */
+export const glow = (level: number) => Math.max(0, Math.min(1, (level - 0.22) / 0.5));
+
+/** The group's level at a token of the test text, where 1 is its strongest. */
+export const heatLevel = (atlas: Atlas, group: number, token: number) => {
+  const { heat } = atlas.groups[group];
+  return heat[token] / peak(heat);
+};
+
+/** Drops words that differ only in case or spacing. */
+export const distinct = (words: string[]) => words.filter((word, i) => words.findIndex((other) => other.trim().toLowerCase() === word.trim().toLowerCase()) === i);
+
+/** Whether a token carries on the word before it. */
+export const isPiece = (word: string) => /^[\p{L}\p{N}\p{P}\p{S}]/u.test(word);
+
+/** Makes a token readable on its own: spaces trimmed, line breaks named. */
+export function visible(word: string): string {
+  if (/^\s*\n/.test(word)) return 'new line';
+  return word.trim() || 'space';
 }

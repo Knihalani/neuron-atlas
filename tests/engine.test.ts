@@ -41,6 +41,14 @@ for (const type of FAMILIES) {
   }
   // Every token at once must equal reading each prefix on its own.
   const all = await runSentences(spec, weights, engine, [sentences[0]], { everyToken: true });
+  // Holding neurons at the values they already have changes nothing. Silencing them does.
+  const frozen = new Uint8Array(all.activations.length / sentences[0].length).fill(1);
+  const last = all.activations.slice(-frozen.length);
+  const one = await runSentences(spec, weights, engine, [sentences[0].slice(0, 1)], {});
+  const same = await runSentences(spec, weights, engine, [sentences[0].slice(0, 1)], { silence: { mask: frozen, value: one.activations } });
+  assert.deepEqual(same.hidden, one.hidden);
+  const muted = await runSentences(spec, weights, engine, [sentences[0]], { silence: { mask: frozen, value: new Float32Array(frozen.length) } });
+  assert.ok(last.some(Boolean) && muted.hidden.some((value, i) => Math.abs(value - all.hidden[all.hidden.length - muted.hidden.length + i]) > 1e-4));
   for (let t = 0; t < 5; t++) {
     const prefix = await runSentences(spec, weights, engine, [sentences[0].slice(0, t + 1)]);
     near(all.activations.subarray(t * neurons, (t + 1) * neurons), prefix.activations, 1e-5, `${type} prefix ${t}`);
